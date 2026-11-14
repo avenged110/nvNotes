@@ -1,6 +1,11 @@
 nvNotes.xcodeproj/xcuserdata/
 nvNotes.xcodeproj/project.xcworkspace/xcuserdata/
 /build/
+/Screenshot Notes/
 .DS_Store
 DerivedData/
 *.dmg
+
+# Test harness build products and generated scratch notes
+/Tests/.build/
+/Tests/Scratch/

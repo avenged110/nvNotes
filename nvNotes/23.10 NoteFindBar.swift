@@ -1104,6 +1104,44 @@ final class NoteEditorContainer: NSView {
     /// pinned bar, and the bar is following the system, so it has to be told.
     private var systemAppearanceObservation: NSKeyValueObservation?
 
+    // MARK: Markdown Notes
+    //
+    // All nil / `.text` for a plain-text note, and never touched. Declared here because an
+    // extension cannot hold storage; everything that uses them is in 23.20
+    // MarkdownView.swift.
+
+    /// The "View as" bar beneath the body. Present only for a Markdown note.
+    var viewModeBar: NoteViewModeBar?
+
+    /// The rendered, read-only view. Built the first time it is asked for.
+    var markdownPane: NoteMarkdownPane?
+
+    /// Handed to the pane when it is built, so Escape in it can close the note.
+    weak var markdownStore: NoteStore?
+
+    /// Covers the body with a spinner while a slow static rendering is on its way. See
+    /// `NoteEditorContainer.showMarkdownLoadingIfStillWaiting`.
+    var markdownLoadingView: NoteMarkdownLoadingView?
+
+    /// Bumped by every view-mode switch, so a spinner scheduled for an earlier switch
+    /// never appears for a later one.
+    var markdownLoadingToken = 0
+
+    /// The spinner took the keyboard from the editor it hid; it goes to whichever view
+    /// replaces the spinner.
+    var markdownLoadingTookKeyboard = false
+
+    /// Which view of the note is showing. Changed only by `setViewMode(_:)`.
+    var viewMode: NoteViewMode = .text
+
+    /// Counts changes to the editor's characters, so the static view can tell its text is
+    /// unchanged without comparing it — see `NoteMarkdownPane.show`.
+    var markdownTextRevision = 0
+
+    /// Pins the body's bottom edge — to the container, or to the view-mode bar once one is
+    /// installed.
+    var bodyBottomConstraint: NSLayoutConstraint?
+
     init(scrollView: NSScrollView, textView: NoteTextView) {
         self.scrollView = scrollView
         self.textView = textView
@@ -1125,6 +1163,9 @@ final class NoteEditorContainer: NSView {
         let height = findBar.heightAnchor.constraint(equalToConstant: findBar.preferredHeight)
         barHeightConstraint = height
 
+        let bodyBottom = scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        bodyBottomConstraint = bodyBottom
+
         NSLayoutConstraint.activate([
             findBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             findBar.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -1134,7 +1175,7 @@ final class NoteEditorContainer: NSView {
             scrollView.topAnchor.constraint(equalTo: findBar.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            bodyBottom
         ])
 
         findBar.isHidden = true
@@ -1154,7 +1195,7 @@ final class NoteEditorContainer: NSView {
     /// the override is removed and inheritance resumes.
     func setBodyPinnedLight(_ pinned: Bool) {
         isBodyPinnedLight = pinned
-        applyFindBarAppearance()
+        applyChromeAppearance()
 
         guard pinned else {
             systemAppearanceObservation = nil
@@ -1162,12 +1203,16 @@ final class NoteEditorContainer: NSView {
         }
         guard systemAppearanceObservation == nil else { return }
         systemAppearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.applyFindBarAppearance() }
+            MainActor.assumeIsolated { self?.applyChromeAppearance() }
         }
     }
 
-    private func applyFindBarAppearance() {
-        findBar.appearance = isBodyPinnedLight ? NSApp.effectiveAppearance : nil
+    /// The find bar, and a Markdown note's view-mode bar: the container's chrome, both of
+    /// which follow the system whatever the body is pinned to.
+    func applyChromeAppearance() {
+        let appearance = isBodyPinnedLight ? NSApp.effectiveAppearance : nil
+        findBar.appearance = appearance
+        viewModeBar?.appearance = appearance
     }
 
     /// Grows or shrinks the bar to match its contents, pushing the note body with it.
@@ -1334,6 +1379,23 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
               let raw = notification.userInfo?[NoteFindAction.userInfoKey] as? String,
               let action = NoteFindAction(rawValue: raw) else { return }
 
+        // A Markdown note's static view has no text the bar can search. Every find command
+        // but one means "search this note", so each takes the note back to its editor and
+        // then does what it would have done there — only after the switch has been drawn,
+        // so the bar's slide is not competing with it. See
+        // `NoteEditorContainer.switchToTextView(then:)`.
+        //
+        // The exception is ⌘E, "use selection": the selection it would take is the hidden
+        // editor's, not the one on screen, so it does nothing here.
+        if let container, container.viewMode == .markdown {
+            guard action != .useSelection else { return }
+            container.switchToTextView { [weak self] in self?.perform(action) }
+            return
+        }
+        perform(action)
+    }
+
+    private func perform(_ action: NoteFindAction) {
         switch action {
         case .toggle: toggleVisibility()
         case .next: stepOrShow(forward: true)
@@ -1382,7 +1444,10 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
 
     /// Hides the bar and returns the keyboard to the note, leaving the insertion point on
     /// the match that was current.
-    func hide() {
+    ///
+    /// `animated: false` is for the one caller that is replacing the view under the bar in
+    /// the same frame — switching a Markdown note to its static view.
+    func hide(animated: Bool = true) {
         guard container?.isFindBarVisible == true else { return }
         // Records the query the person typed and walked away from. See
         // `NoteFindBar.recordRecentQuery`.
@@ -1401,7 +1466,7 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
         }
 
         // Takes the highlights off as part of closing — see `setFindBarVisible`.
-        container?.setFindBarVisible(false)
+        container?.setFindBarVisible(false, animated: animated)
 
         // AFTER the close, not before: resigning the find field sends its action one last
         // time, and a clear that ran ahead of that would be undone by it.

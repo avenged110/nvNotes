@@ -28,10 +28,22 @@ import SwiftUI
 struct NotesListView: View {
     @Environment(NoteStore.self) private var store
 
+    /// Read here so changing the setting invalidates this body and reaches
+    /// `updateNSView`, which re-badges the rows on screen.
+    @AppStorage(Preferences.noteBadgeVisibilityKey)
+    private var badgeVisibility: NoteBadgeVisibility = .markdownOnly
+    @AppStorage(Preferences.showNoteBadgesKey)
+    private var showsBadges = false
+
     var body: some View {
         NotesTableRepresentable(
             notes: store.filteredNotes,
+            contentRevision: store.listContentRevision,
+            searchText: store.searchText,
+            createdNote: store.lastCreatedNote,
             selectedNote: store.selectedNote,
+            badges: badgeVisibility.effective(showing: showsBadges),
+            today: CurrentDay.shared.today,
             store: store)
     }
 }
@@ -41,7 +53,26 @@ struct NotesListView: View {
 private struct NotesTableRepresentable: NSViewRepresentable {
 
     let notes: [Note]
+    /// `NoteStore.listContentRevision`. Never read: its changing is what makes SwiftUI
+    /// call `updateNSView` when a row's content changed and nothing else here did.
+    let contentRevision: Int
+    /// The query `notes` was filtered by. A structural change under an unchanged query is
+    /// a note being added or removed, and is animated; one that comes with a new query is
+    /// the list being refiltered as the person types, and is not. See `updateNSView`.
+    let searchText: String
+    /// `NoteStore.lastCreatedNote`. Its row is always animated in, even when the same
+    /// update refilters the list. See `updateNSView`.
+    let createdNote: Note?
     let selectedNote: Note?
+
+    /// Which notes show a file-type badge. See `NoteBadgeVisibility`.
+    let badges: NoteBadgeVisibility
+
+    /// `CurrentDay.shared.today`. Read in `NotesListView.body`, so the list is updated when
+    /// the day turns — and only then — and `updateNSView` re-dates the rows on screen: a
+    /// note from "today" has to go from a time to a date at midnight.
+    let today: Date
+
     let store: NoteStore
 
     // MARK: - Coordinator
@@ -50,6 +81,18 @@ private struct NotesTableRepresentable: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
         var notes: [Note] = []
+
+        /// The query the current `notes` were filtered by. See `searchText`.
+        var searchText = ""
+
+        /// The created note whose row has already been animated in, so it animates once.
+        weak var animatedCreatedNote: Note?
+
+        /// Mirrors the badge preference, for the rows `tableView(_:viewFor:row:)` builds.
+        var badges: NoteBadgeVisibility = .off
+
+        /// The day the rows on screen were dated against. See `NotesTableRepresentable.today`.
+        var today: Date = .distantPast
         var store: NoteStore?
         weak var tableView: NoteTableView?
 
@@ -142,7 +185,7 @@ private struct NotesTableRepresentable: NSViewRepresentable {
             cell.onCancelTitle = { [weak self] in
                 self?.endEditing()
             }
-            cell.configure(note: note)
+            cell.configure(note: note, badges: badges)
 
             // A row that was being renamed when it got reconfigured — recycled back into
             // view, or refreshed by a rescan — resumes its edit. `beginEditing` is a no-op
@@ -276,8 +319,8 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         /// Builds the menu for a secondary click on the row at `row`.
         ///
         /// The items, order, and key equivalents are the File menu's note actions verbatim
-        /// — Rename, Reveal in Finder, Close Selected Note, Delete — calling the same store
-        /// methods. The key equivalents are shown but unhandled, so the menu teaches them
+        /// — Rename, Reveal in Finder, Edit With, Convert to…, Close Selected Note, Delete —
+        /// calling the same store methods. The key equivalents are shown but unhandled, so the menu teaches them
         /// rather than competing for them.
         ///
         /// The clicked row is selected first, so every item acts on the note under the
@@ -310,6 +353,15 @@ private struct NotesTableRepresentable: NSViewRepresentable {
 
             menu.addItem(EditWithMenuItem(store: store, note: { note }))
 
+            // Worded from the note's format now; the menu is built afresh on every
+            // showing, so it is never stale.
+            let convertTarget = note.format.other
+            menu.addItem(NoteActionMenuItem(title: convertTarget.convertMenuTitle,
+                                            keyEquivalent: "c",
+                                            keyEquivalentModifierMask: [.command, .option]) {
+                Task { await store.convert(note, to: convertTarget) }
+            })
+
             menu.addItem(NoteActionMenuItem(title: "Close Selected Note",
                                             keyEquivalent: "d",
                                             keyEquivalentModifierMask: .command) { [weak self] in
@@ -329,7 +381,10 @@ private struct NotesTableRepresentable: NSViewRepresentable {
 
         /// Moves the table's selection to `note` without reporting the change back to the
         /// store — used when the store is the one that changed the selection.
-        func syncSelection(to note: Note?) {
+        ///
+        /// `animatedScroll` glides the list to the row over `scrollDuration` instead of
+        /// jumping there. Used for a new note that joined the list off screen.
+        func syncSelection(to note: Note?, animatedScroll: Bool = false) {
             guard let tableView else { return }
             guard let note, let row = notes.firstIndex(where: { $0 === note }) else {
                 withSuppressedCallbacks { tableView.deselectAll(nil) }
@@ -338,8 +393,55 @@ private struct NotesTableRepresentable: NSViewRepresentable {
             guard tableView.selectedRow != row else { return }
             withSuppressedCallbacks {
                 tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                tableView.scrollRowToVisible(row)
+                scrollToReveal(row: row, animated: animatedScroll)
             }
+        }
+
+        /// How long the glide to an off-screen new note takes. Fixed rather than scaled by
+        /// distance: from far down a long list, a distance-scaled glide would drag on, and
+        /// the content it passes over is a blur either way.
+        private static let scrollDuration: TimeInterval = 0.2
+
+        /// Whether any part of the first row, or the padding above it, is on screen.
+        var isFirstRowShowing: Bool {
+            guard let tableView, !notes.isEmpty else { return false }
+            return tableView.visibleRect.minY < tableView.rect(ofRow: 0).maxY
+        }
+
+        /// Scrolls the least distance that brings `row` fully into view, as
+        /// `scrollRowToVisible` does — except that the first row is revealed together with
+        /// the padding above it, all the way to the top of the list. `scrollRowToVisible`
+        /// stops at the row's own edge, leaving the inset style's top padding cut off.
+        func scrollToReveal(row: Int, animated: Bool) {
+            guard let tableView, let scrollView = tableView.enclosingScrollView else { return }
+            let clipView = scrollView.contentView
+            let rowRect = tableView.rect(ofRow: row)
+            let visible = clipView.bounds
+            var origin = visible.origin
+            if row == 0 || rowRect.minY < visible.minY {
+                origin.y = row == 0 ? 0 : rowRect.minY
+            } else if rowRect.maxY > visible.maxY {
+                origin.y = rowRect.maxY - visible.height
+            } else {
+                return
+            }
+            // Clamped to the document, so the glide never overshoots into the elastic band.
+            let maxY = max(0, tableView.frame.height - visible.height)
+            origin.y = min(max(origin.y, 0), maxY)
+            guard origin.y != visible.origin.y else { return }
+
+            guard animated else {
+                clipView.setBoundsOrigin(origin)
+                scrollView.reflectScrolledClipView(clipView)
+                return
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.scrollDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clipView.animator().setBoundsOrigin(origin)
+            }
+            // Keeps the overlay scroller in step with the glide.
+            scrollView.reflectScrolledClipView(clipView)
         }
     }
 
@@ -410,6 +512,12 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         tableView.onPrimaryClick = { [weak coordinator = context.coordinator] row in
             coordinator?.selectNote(at: row)
         }
+        // The WINDOW's undo manager, asked of the window itself. A view's `undoManager`
+        // walks the responder chain, and the SwiftUI hosting view on that chain can answer
+        // with a manager of its own — one Edit ▸ Undo never looks at.
+        store.windowUndoManagerProvider = { [weak tableView] in
+            unsafe tableView?.window?.undoManager
+        }
 
         scrollView.documentView = tableView
 
@@ -417,6 +525,10 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         coordinator.tableView = tableView
         coordinator.store = store
         coordinator.notes = notes
+        coordinator.searchText = searchText
+        coordinator.animatedCreatedNote = createdNote
+        coordinator.badges = badges
+        coordinator.today = today
 
         coordinator.withSuppressedCallbacks { tableView.reloadData() }
         coordinator.syncSelection(to: selectedNote)
@@ -429,6 +541,35 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.store = store
 
+        // The badge preference changed. The rows on screen are re-badged in place — no
+        // reload, so a rename in progress is undisturbed — and rows built later read the
+        // coordinator's copy. Done against the rows as they are NOW, before the note list
+        // below is replaced; a structural change reloads them all anyway.
+        if coordinator.badges != badges {
+            coordinator.badges = badges
+            let current = coordinator.notes
+            tableView.enumerateAvailableRowViews { rowView, row in
+                guard row >= 0, row < current.count else { return }
+                (rowView.view(atColumn: 0) as? NoteRowCell)?
+                    .applyBadge(for: current[row], badges: badges)
+            }
+        }
+
+        // The day turned. Only the rows on screen are re-dated, in place — no reload, so a
+        // rename in progress is undisturbed (`configure` leaves an editing title alone) —
+        // and a row scrolled in later is dated as it is built. `configure` assigns only a
+        // stamp that actually changed, so most rows here do nothing at all.
+        if coordinator.today != today {
+            coordinator.today = today
+            let current = coordinator.notes
+            let badges = coordinator.badges
+            tableView.enumerateAvailableRowViews { rowView, row in
+                guard row >= 0, row < current.count else { return }
+                (rowView.view(atColumn: 0) as? NoteRowCell)?
+                    .configure(note: current[row], badges: badges)
+            }
+        }
+
         let oldNotes = coordinator.notes
         coordinator.notes = notes
 
@@ -439,9 +580,76 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         let structureChanged = oldNotes.count != notes.count
             || !zip(oldNotes, notes).allSatisfy { $0 === $1 }
 
+        let queryChanged = coordinator.searchText != searchText
+        coordinator.searchText = searchText
+
+        // A note just created. Creating from typed text also clears the query, so the same
+        // update usually swaps a filtered list for the full one, which reloads instantly.
+        // The new note is held out of that, then animated in on its own.
+        var arrival: (note: Note, row: Int)?
+        if let createdNote, coordinator.animatedCreatedNote !== createdNote,
+           let row = notes.firstIndex(where: { $0 === createdNote }) {
+            coordinator.animatedCreatedNote = createdNote
+            arrival = (createdNote, row)
+        }
+
         if structureChanged {
-            coordinator.withSuppressedCallbacks { tableView.reloadData() }
-            coordinator.syncSelection(to: selectedNote)
+            // The note being renamed left the list — deleted, or gone from disk. Its row is
+            // about to go, so the edit goes with it; left set, it would block every later
+            // content refresh below.
+            if let editingID = coordinator.editingNoteID,
+               !notes.contains(where: { $0.id == editingID }) {
+                coordinator.editingNoteID = nil
+            }
+
+            var base = notes
+            if let arrival { base.remove(at: arrival.row) }
+
+            coordinator.notes = base
+            coordinator.withSuppressedCallbacks {
+                if base.count == oldNotes.count, zip(oldNotes, base).allSatisfy({ $0 === $1 }) {
+                    // Only the arrival changed; nothing to do before it.
+                } else if !queryChanged, let edit = RowEdit(from: oldNotes, to: base) {
+                    edit.apply(to: tableView)
+                } else {
+                    tableView.reloadData()
+                }
+            }
+            coordinator.notes = notes
+            // A row that left from the top of the list — or the first row arriving — would
+            // otherwise leave the list resting on the new first row's edge, with the
+            // padding above it scrolled out of view. Only when the top was already showing.
+            if arrival == nil, coordinator.isFirstRowShowing {
+                coordinator.scrollToReveal(row: 0, animated: true)
+            }
+            if let arrival {
+                // Animated only where the person can see it land. Off screen — typically
+                // the list scrolled down while the note joins at the top — a row animation
+                // running under the scroll reads as the list emptying and sliding back, so
+                // the note appears in place and the scroll is animated instead.
+                // Measured from the table's own row rects, which include the inset style's
+                // top padding: where the row now at that index starts, or where the last
+                // row ends when the note joins at the bottom.
+                let landing: CGFloat
+                if arrival.row < base.count {
+                    landing = tableView.rect(ofRow: arrival.row).minY
+                } else if let last = base.indices.last {
+                    landing = tableView.rect(ofRow: last).maxY
+                } else {
+                    landing = 0
+                }
+                let visible = tableView.visibleRect
+                let isOnScreen = landing >= visible.minY && landing < visible.maxY
+                coordinator.withSuppressedCallbacks {
+                    tableView.insertRows(at: IndexSet(integer: arrival.row),
+                                         withAnimation: isOnScreen ? [.effectFade, .slideDown] : [])
+                }
+                // Off screen, the note is already in place and the list glides to it, rather
+                // than jumping there.
+                coordinator.syncSelection(to: selectedNote, animatedScroll: !isOnScreen)
+            } else {
+                coordinator.syncSelection(to: selectedNote)
+            }
         } else {
             // Same rows, so only their CONTENT may have changed. Refreshing just the
             // visible rows preserves scroll position and selection. Skipped while a rename
@@ -471,6 +679,76 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         coordinator.tableView = nil
         coordinator.store = nil
         coordinator.notes = []
+    }
+}
+
+// MARK: - RowEdit
+
+/// A change to the list that is only rows leaving and rows arriving, every other note keeping
+/// its order — a note created, deleted, or appearing or disappearing on disk — applied as an
+/// animated edit rather than a reload.
+///
+/// A row that leaves fades out while it collapses, and the rows below slide up through the
+/// space it vacated, in one movement (`.slideUp` with `.effectFade`); a row that arrives fades
+/// in as the rows below slide down to make room for it. This is the same coordinated
+/// fade-and-reflow the Film Tracker Imports list uses for a removed card, done with
+/// NSTableView's own row animation, which already animates the rows around the change
+/// together and keeps the selection and alternating stripes correct throughout.
+///
+/// Anything else — a reorder, or a change too large to read as individual rows — is not an
+/// edit and returns nil, so the caller reloads instead. A wholesale rescan that animated
+/// dozens of rows at once would look like noise, not like a note being added or removed.
+@MainActor
+private struct RowEdit {
+    /// Row indexes in the OLD list.
+    let removed: IndexSet
+    /// Row indexes in the NEW list.
+    let inserted: IndexSet
+
+    /// The most rows one edit animates. Past this, the change reloads instantly.
+    private static let maximumAnimatedRows = 8
+
+    init?(from old: [Note], to new: [Note]) {
+        let difference = new.map(ObjectIdentifier.init)
+            .difference(from: old.map(ObjectIdentifier.init))
+        guard !difference.isEmpty,
+              difference.count <= Self.maximumAnimatedRows else { return nil }
+
+        var removed = IndexSet()
+        var inserted = IndexSet()
+        for change in difference {
+            switch change {
+            case let .remove(offset, _, associatedWith):
+                // An associated pair is a MOVE — a note that changed place, e.g. re-sorted
+                // after an edit. Not an add or a remove; reload.
+                guard associatedWith == nil else { return nil }
+                removed.insert(offset)
+            case let .insert(offset, _, associatedWith):
+                guard associatedWith == nil else { return nil }
+                inserted.insert(offset)
+            }
+        }
+        // `difference(from:)` reports a reorder as an unrelated remove and insert of the
+        // same note unless asked to infer moves; a note on both sides is one.
+        let removedIDs = Set(removed.map { ObjectIdentifier(old[$0]) })
+        if inserted.contains(where: { removedIDs.contains(ObjectIdentifier(new[$0])) }) {
+            return nil
+        }
+        self.removed = removed
+        self.inserted = inserted
+    }
+
+    func apply(to tableView: NSTableView) {
+        tableView.beginUpdates()
+        // Removals are given in old indexes and insertions in new ones, which is exactly
+        // how NSTableView interprets them inside one update block.
+        if !removed.isEmpty {
+            tableView.removeRows(at: removed, withAnimation: [.effectFade, .slideUp])
+        }
+        if !inserted.isEmpty {
+            tableView.insertRows(at: inserted, withAnimation: [.effectFade, .slideDown])
+        }
+        tableView.endUpdates()
     }
 }
 

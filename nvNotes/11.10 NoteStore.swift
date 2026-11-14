@@ -50,6 +50,96 @@ final class NoteStore: Loggable {
     /// list view renders.
     private(set) var filteredNotes: [Note] = []
 
+    /// Bumped when a listed note's row CONTENT changes — its preview, as it is typed into
+    /// — while `filteredNotes` itself holds the same notes in the same order. The list
+    /// reads it so that such a change reaches its rows: SwiftUI skips updating a view whose
+    /// inputs compare the same, and an array of the same note objects does.
+    private(set) var listContentRevision = 0
+
+    /// The note `createNote()` most recently made. The list animates this note's row in
+    /// even when the same change also refilters the list, because creating from typed text
+    /// clears the query (see `NotesListView`'s `RowEdit`). Weak, so it never keeps a
+    /// deleted note alive.
+    private(set) weak var lastCreatedNote: Note?
+
+    /// A note moved to the Trash by `delete(_:)`, with where it came from, so ⌘Z can put
+    /// it back. See `undoLastDeletion()`.
+    private struct TrashedNote {
+        let id = UUID()
+        /// Where the note goes back to. Rewritten when the notes folder is followed to a
+        /// new location — see `relocateSourceFolderIfMoved()`.
+        var originalURL: URL
+        let trashedURL: URL
+    }
+
+    /// Deletions ⌘Z can undo, most recent last. Emptied as soon as a note is edited:
+    /// from then on ⌘Z belongs to the editor's own undo history. Also emptied when the
+    /// library is replaced, whose notes these are not.
+    ///
+    /// Each deletion is ALSO registered with the main window's undo manager, so Edit ▸
+    /// Undo offers "Undo Delete" and ⌘Z reaches it the standard way — from anywhere but
+    /// the editor, whose undo history is its own (see 23.00 NoteEditorView.swift). This
+    /// stack is what ⌘Z restores from where that does not reach; see
+    /// `AppDelegate.undoKeyResponse(to:in:store:)`.
+    private var deletionUndoStack: [TrashedNote] = []
+
+    /// Supplies the main window's own undo manager — the one Edit ▸ Undo validates
+    /// against — set by the notes list. Resolved at each use rather than captured once,
+    /// since the window may not exist yet when the list is built.
+    @ObservationIgnored var windowUndoManagerProvider: (() -> UndoManager?)?
+    private var windowUndoManager: UndoManager? { windowUndoManagerProvider?() }
+
+    /// Forgets every deletion, in this stack and in the window's undo manager.
+    private func discardDeletionUndo() {
+        guard !deletionUndoStack.isEmpty else { return }
+        deletionUndoStack.removeAll()
+        windowUndoManager?.removeAllActions(withTarget: self)
+    }
+
+    /// The name a deletion goes by in the window's undo manager — Edit ▸ Undo Delete —
+    /// and how a deletion is told apart from the typing that shares that manager. See
+    /// `AppDelegate.undoKeyResponse(to:in:store:)`.
+    static let deletionUndoActionName = "Delete"
+
+    /// Whether ⌘Z would restore a deleted note rather than undo in the editor.
+    var canUndoDeletion: Bool { !deletionUndoStack.isEmpty }
+
+    /// One restoration at a time, as one creation at a time — see `isCreatingNote`.
+    private var isRestoringNote = false
+
+    /// Notes whose move to the Trash is in flight. A held ⌘⌫ repeats, and a second
+    /// delete of the same note arriving during the first's `await` found its file already
+    /// gone and raised a "could not be moved to the Trash" alert for a delete that worked.
+    private var notesBeingDeleted: Set<ObjectIdentifier> = []
+
+    /// Whether `note` is still one of the library's — not deleted, and not from a library
+    /// since replaced. A menu or row can outlive its note by a run-loop turn.
+    private func isInLibrary(_ note: Note) -> Bool {
+        notesByURL[NoteFileStore.libraryKey(for: note.url)] === note
+    }
+
+    /// Whether the open note is showing its static Markdown view rather than its text.
+    /// Mirrored here by the editor (`NoteEditorContainer.setViewMode`) so the View menu
+    /// can word and enable its item; the editor owns the state itself.
+    var isShowingStaticMarkdown = false
+
+    /// Whether the open note is a Markdown note showing its static view. Unlike
+    /// `isShowingStaticMarkdown` alone, false once that note is closed or deleted, or
+    /// another kind of note opens: the flag is reset only when the next Markdown note's
+    /// editor is built.
+    var isStaticMarkdownOnScreen: Bool {
+        isShowingStaticMarkdown && selectedNote?.isMarkdown == true
+    }
+
+    /// Bumped when a note's file format changes (`convert(_:to:)`). `Note` is not
+    /// observable and a conversion keeps the same object selected, so this is what tells
+    /// the editor to rebuild — gaining or losing the Markdown view bar — and the File
+    /// menu to reword its "Convert to" item.
+    private(set) var noteFormatRevision = 0
+
+    /// True while `convert(_:to:)` is waiting on the file layer. See the guard there.
+    private var isConvertingNote = false
+
     /// The note whose body is shown in the editor. Nil when nothing is selected, which is
     /// the state that shows the empty body placeholder.
     private(set) var selectedNote: Note?
@@ -294,9 +384,12 @@ final class NoteStore: Loggable {
 
         // Sorted before bodies are read, so "the first N" means the first N ROWS — the
         // ones that will actually be on screen — rather than an arbitrary directory order.
+        // The same order as `precedes(_:_:)`, on stubs. Change one and change the other.
         stubs.sort { lhs, rhs in
             if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
-            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            let byTitle = lhs.title.localizedStandardCompare(rhs.title)
+            if byTitle != .orderedSame { return byTitle == .orderedAscending }
+            return lhs.url.lastPathComponent < rhs.url.lastPathComponent
         }
 
         // Pass two: bodies for the visible rows, plus whichever note is about to be
@@ -338,10 +431,10 @@ final class NoteStore: Loggable {
             rebuilt.append(note)
             if isRestored { restoredNote = note }
 
-            // Computed ONCE. `libraryKey(for:)` standardizes the URL and re-composes its
-            // last component, so asking for it twice per note doubled that work across the
-            // whole library before the first frame.
-            let key = NoteFileStore.libraryKey(for: stub.url)
+            // Computed ONCE, when the stub was built. `libraryKey(for:)` standardizes the
+            // URL and re-composes its last component, so asking for it again per note
+            // doubled that work across the whole library before the first frame.
+            let key = stub.key
             notesByURL[key] = note
             // Only a note whose final state is genuinely known may claim to be up to
             // date — an unread one must be left for the scan to fill in.
@@ -488,6 +581,10 @@ final class NoteStore: Loggable {
             filteredNotes = []
             selectedNote = nil
             pinnedNote = nil
+            // The deletions belong to the old folder. Left standing, ⌘Z after a folder
+            // change tried to restore one into a folder no longer in use, and raised a
+            // "not inside the chosen notes folder" alert for a key that should do nothing.
+            discardDeletionUndo()
         }
 
         await rescan()
@@ -655,6 +752,13 @@ final class NoteStore: Loggable {
         }
         notesByURL = relocatedByURL
         lastScanStamps = relocatedStamps
+        // A trashed note goes back to the folder where it now is, not to the path the
+        // folder had — which no longer exists, and is outside the folder adopted below.
+        for index in deletionUndoStack.indices {
+            let name = deletionUndoStack[index].originalURL.lastPathComponent
+            deletionUndoStack[index].originalURL =
+                relocated.appendingPathComponent(name, isDirectory: false)
+        }
         if let selected = selectedNote {
             Preferences.lastSelectedNotePath = selected.url.path(percentEncoded: false)
         }
@@ -720,6 +824,7 @@ final class NoteStore: Loggable {
     private func resetLibrary() {
         allNotes = []
         filteredNotes = []
+        discardDeletionUndo()
         notesByURL = [:]
         lastScanStamps = [:]
         selectedNote = nil
@@ -815,8 +920,10 @@ final class NoteStore: Loggable {
         for record in records {
             // Every by-URL map here is keyed canonically, never by raw URL: the same file
             // can be enumerated in one Unicode composition and created in another. See
-            // `NoteFileStore.libraryKey(for:)`.
-            let key = NoteFileStore.libraryKey(for: record.url)
+            // `NoteFileStore.libraryKey(for:)`. The key arrives WITH the record, derived
+            // on the file actor: deriving it here cost 325 ms per rescan at twenty
+            // thousand notes (measured), on the main thread, on every app activation.
+            let key = record.libraryKey
             newStamps[key] = record.changeStamp
 
             // A metadata-only record with no `Note` to attach to would become a blank
@@ -829,7 +936,7 @@ final class NoteStore: Loggable {
                 guard let full = await fileStore.reread(url: record.url) else { continue }
                 libraryChanged = true
                 let note = Note(record: full)
-                let fullKey = NoteFileStore.libraryKey(for: full.url)
+                let fullKey = full.libraryKey
                 newStamps[fullKey] = full.changeStamp
                 rebuilt.append(note)
                 rebuiltByURL[fullKey] = note
@@ -925,7 +1032,9 @@ final class NoteStore: Loggable {
 
     /// The library's display order: most recently modified first. Ties break on title so
     /// the order is total and stable — otherwise two notes written in the same second
-    /// could swap places between scans.
+    /// could swap places between scans. Two notes can share a title as well (the same
+    /// name in two formats, "Ideas.txt" and "Ideas.md"), so the filename settles what the
+    /// title cannot.
     private func sorted(_ notes: [Note]) -> [Note] {
         notes.sorted(by: Self.precedes)
     }
@@ -937,7 +1046,9 @@ final class NoteStore: Loggable {
         if lhs.modificationDate != rhs.modificationDate {
             return lhs.modificationDate > rhs.modificationDate
         }
-        return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        let byTitle = lhs.title.localizedStandardCompare(rhs.title)
+        if byTitle != .orderedSame { return byTitle == .orderedAscending }
+        return lhs.url.lastPathComponent < rhs.url.lastPathComponent
     }
 
     /// Whether `notes` is already in display order.
@@ -1096,6 +1207,9 @@ final class NoteStore: Loggable {
 
         note.updateBodyFromEditor(body)
 
+        // An edit starts the editor's undo history; deletions are no longer what ⌘Z undoes.
+        discardDeletionUndo()
+
         // The edit changed searchable text, so a note being typed into can fall into or
         // out of the active query. Only the EDITED note can have changed, so only it is
         // re-evaluated, and never with a full pass over the library.
@@ -1125,12 +1239,12 @@ final class NoteStore: Loggable {
         }
 
         // The note's PREVIEW changed. The list refreshes its visible rows' contents in
-        // place when this property is WRITTEN — see `NotesTableRepresentable.updateNSView`
-        // — even when the new array value equals the old. Unconditional: typing into a
-        // note with an empty search field would otherwise leave its row showing the
-        // preview from when it was opened. The flip case above already republishes, so it
-        // returns early rather than write the array twice.
-        filteredNotes = filteredNotes
+        // place when this revision moves — see `NotesTableRepresentable.updateNSView`.
+        // Unconditional: typing into a note with an empty search field would otherwise
+        // leave its row showing the preview from when it was opened. A revision rather
+        // than re-assigning `filteredNotes` to itself: that notifies observers, but the
+        // list's inputs then compare identical and SwiftUI never calls `updateNSView`.
+        listContentRevision &+= 1
 
         scheduleWrite(for: note)
     }
@@ -1201,7 +1315,7 @@ final class NoteStore: Loggable {
                 // Only the stamp is taken from the round-trip. Applying the full record
                 // would overwrite the body with what was on disk a moment ago and undo
                 // anything typed while the write was in flight.
-                lastScanStamps[NoteFileStore.libraryKey(for: record.url)] = record.changeStamp
+                lastScanStamps[record.libraryKey] = record.changeStamp
                 note.applyDiskStamp(modificationDate: record.modificationDate)
                 // Saved again, so a future failure is news once more.
                 note.hasReportedWriteFailure = false
@@ -1310,12 +1424,13 @@ final class NoteStore: Loggable {
         let title = typed.isEmpty ? "Untitled" : typed
 
         do {
-            let record = try await fileStore.createNote(title: title)
+            let record = try await fileStore.createNote(title: title,
+                                                        format: Preferences.newNoteFormat)
             let note = Note(record: record)
 
             allNotes = sorted(allNotes + [note])
-            notesByURL[NoteFileStore.libraryKey(for: record.url)] = note
-            lastScanStamps[NoteFileStore.libraryKey(for: record.url)] = record.changeStamp
+            notesByURL[record.libraryKey] = note
+            lastScanStamps[record.libraryKey] = record.changeStamp
             noteSelfInflictedWrite(record.url)
 
             // The note set has just grown, so the filter's narrowing state and every
@@ -1325,6 +1440,9 @@ final class NoteStore: Loggable {
             // against the old narrowed state and then be immediately redone by a second,
             // forced pass. One correct filter instead of one wrong one and one right one.
             let queryWasEmpty = searchText.isEmpty
+            // Set before the refilter below publishes the new list, so the list sees both in
+            // the same update.
+            lastCreatedNote = note
             filter.invalidate()
             searchText = ""          // clears the query; triggers applyFilter via didSet
 
@@ -1357,10 +1475,83 @@ final class NoteStore: Loggable {
         ExternalEditors.open(note.url, with: application)
     }
 
+    /// Converts `note` to `format` — File ▸ Convert to… and the list's contextual copy of
+    /// it — keeping it selected at its new location. Its title and contents are unchanged;
+    /// only its file's extension is. See `NoteFileStore.convert(url:to:)`.
+    func convert(_ note: Note, to format: NoteFileFormat) async {
+        guard note.format != format else { return }
+        guard isInLibrary(note), !notesBeingDeleted.contains(ObjectIdentifier(note)) else { return }
+
+        // One conversion at a time. A held ⌥⌘C repeats, and a second conversion started
+        // before the first had moved the note would read the OLD path — then find its
+        // destination taken by the first's result and report a collision with itself.
+        guard !isConvertingNote else { return }
+        isConvertingNote = true
+        defer { isConvertingNote = false }
+
+        // Any outstanding body write must land at the OLD path before the file moves.
+        await flushPendingWrite()
+
+        let oldURL = note.url
+        do {
+            let record = try await fileStore.convert(url: oldURL, to: format)
+
+            noteSelfInflictedWrite(oldURL)
+            noteSelfInflictedWrite(record.url)
+
+            let oldKey = NoteFileStore.libraryKey(for: oldURL)
+            notesByURL.removeValue(forKey: oldKey)
+            lastScanStamps.removeValue(forKey: oldKey)
+
+            note.applyRename(newTitle: record.title, newURL: record.url)
+            moveSpellCheckingChoice(from: oldURL, to: record.url)
+            notesByURL[record.libraryKey] = note
+            lastScanStamps[record.libraryKey] = record.changeStamp
+
+            // Only an open note has an editor to rebuild or a view flag to correct.
+            let isSelected = selectedNote === note
+            if isSelected {
+                // A Markdown note's static view goes with its format. The editor rebuilt
+                // for the converted note (see `noteFormatRevision`) re-states this itself
+                // for a Markdown note; for a plain-text one nothing else would clear it.
+                isShowingStaticMarkdown = false
+                // The rebuild replaces the text view, so a keyboard that was in it would
+                // be left nowhere — ⌥⌘C pressed mid-sentence must not end the typing. The
+                // new editor claims it back (see `editorFocusRequest`). The static view's
+                // text view goes with the rebuild too, so a keyboard there follows the
+                // note into its new editor as well.
+                let responder = NSApp.keyWindow?.firstResponder
+                if responder is NoteTextView || responder is NoteMarkdownTextView {
+                    editorFocusRequest = note.id
+                }
+            }
+            noteFormatRevision &+= 1
+
+            allNotes = sorted(allNotes)
+            applyFilter(forceUncached: true)
+            // The row's file-type badge follows the format; the rows are the same notes in
+            // the same order, so this is what refreshes them.
+            listContentRevision &+= 1
+            // Unlike a rename, the selection is not reasserted: the note was selected when
+            // the conversion was asked for, and if the person has since moved on, pulling
+            // them back would be the conversion overriding them.
+            if isSelected {
+                explicitSelectionToken += 1
+                Preferences.lastSelectedNotePath = record.url.path(percentEncoded: false)
+            }
+        } catch {
+            Self.log("Convert failed for \(note.title): \(error.localizedDescription)")
+            presentError(error, title: "The note could not be converted.")
+        }
+    }
+
     /// Renames `note`, keeping it selected at its new location.
     func rename(_ note: Note, to newTitle: String) async {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != note.title else { return }
+        // A rename committed by a row whose note was deleted under it — the field editor
+        // ends as the row leaves, and commits — has no file left to rename.
+        guard isInLibrary(note), !notesBeingDeleted.contains(ObjectIdentifier(note)) else { return }
 
         // Any outstanding body write must land at the OLD path before the file moves.
         await flushPendingWrite()
@@ -1373,7 +1564,7 @@ final class NoteStore: Loggable {
             noteSelfInflictedWrite(record.url)
 
             let oldKey = NoteFileStore.libraryKey(for: oldURL)
-            let newKey = NoteFileStore.libraryKey(for: record.url)
+            let newKey = record.libraryKey
 
             notesByURL.removeValue(forKey: oldKey)
             lastScanStamps.removeValue(forKey: oldKey)
@@ -1396,8 +1587,13 @@ final class NoteStore: Loggable {
         }
     }
 
-    /// Moves `note` to the Trash and selects the note that took its place in the list.
+    /// Moves `note` to the Trash. If it was the selected note, nothing is selected
+    /// afterward; the selection does not move to a neighbor.
     func delete(_ note: Note) async {
+        guard isInLibrary(note), !notesBeingDeleted.contains(ObjectIdentifier(note)) else { return }
+        notesBeingDeleted.insert(ObjectIdentifier(note))
+        defer { notesBeingDeleted.remove(ObjectIdentifier(note)) }
+
         // Cancel rather than flush: writing a note about to be trashed would recreate it.
         // `hadPendingWrite` is remembered so the catch below can reschedule if the delete
         // fails — otherwise the note stays in the library with unsaved text and nothing to
@@ -1409,12 +1605,20 @@ final class NoteStore: Loggable {
             pendingWriteNote = nil
         }
 
-        // Chosen before removal, while the index is still meaningful.
-        let successor = successorAfterDeleting(note)
-
         do {
-            try await fileStore.delete(url: note.url)
+            let trashedURL = try await fileStore.delete(url: note.url)
             noteSelfInflictedWrite(note.url)
+            if let trashedURL {
+                let entry = TrashedNote(originalURL: note.url, trashedURL: trashedURL)
+                deletionUndoStack.append(entry)
+                if let undoManager = windowUndoManager {
+                    let entryID = entry.id
+                    undoManager.registerUndo(withTarget: self) { store in
+                        Task { @MainActor in await store.undoDeletion(entryID: entryID) }
+                    }
+                    undoManager.setActionName(Self.deletionUndoActionName)
+                }
+            }
 
             // A keystroke during the `await` above refilled the slot for the note just
             // trashed. Dropped, as the cancellation at the top dropped the earlier one.
@@ -1430,14 +1634,28 @@ final class NoteStore: Loggable {
             lastScanStamps.removeValue(forKey: key)
             allNotes.removeAll { $0 === note }
 
+            // Deleting the open note closes it exactly as Close Selected Note does: nothing
+            // selected, and the query cleared, so the search field is left empty.
+            //
+            // The query is cleared, not kept. With nothing selected the field shows the
+            // query, and what the query held depended on how the note had been opened:
+            // empty after a click or a creation, but the title itself (or a prefix of it)
+            // when it was reached by typing. So the same deletion sometimes left the field
+            // empty and sometimes left the deleted note's title in it — where Return
+            // re-created the note just trashed.
+            //
+            // Done BEFORE the refilter: with a query still typed, `applyFilter` would
+            // replace a selected note that has left the library with the query's best
+            // match, opening a different note on its own.
+            if selectedNote === note {
+                selectedNote = nil
+                searchText = ""
+                // Bumped so the search field re-reads the store even when the query was
+                // already empty and so did not change.
+                explicitSelectionToken += 1
+                Preferences.lastSelectedNotePath = nil
+            }
             applyFilter(forceUncached: true)
-            selectedNote = successor
-            // The search field still shows the deleted note's title until told otherwise —
-            // and with that title gone from the library, Return there would re-create the
-            // note just trashed. The successor is chosen on the person's behalf, as a
-            // deliberate selection is, so the field is told to show it.
-            explicitSelectionToken += 1
-            Preferences.lastSelectedNotePath = successor?.url.path(percentEncoded: false)
         } catch {
             Self.log("Delete failed for \(note.title): \(error.localizedDescription)")
             // The note is still there, so its unwritten text still has somewhere to go.
@@ -1447,15 +1665,53 @@ final class NoteStore: Loggable {
         }
     }
 
-    /// The note that should be selected once `note` is gone: the one after it in the
-    /// filtered list, or the one before if it was last.
-    private func successorAfterDeleting(_ note: Note) -> Note? {
-        guard let index = filteredNotes.firstIndex(where: { $0 === note }) else {
-            return filteredNotes.first
+    /// Undoes the most recent deletion: moves the note back from the Trash to where it was
+    /// and selects it, as it was when deleted. Driven by ⌘Z where the standard undo has
+    /// nothing to undo — see `AppDelegate.undoKeyResponse(to:in:store:)`.
+    func undoLastDeletion() async {
+        await undoDeletion(entryID: nil)
+    }
+
+    /// Restores the deletion `entryID` names — the window undo manager's action for it —
+    /// or the most recent one when nil.
+    ///
+    /// Also the most recent one when `entryID` names a deletion already restored: by ⌘Z
+    /// in the editor, whose own undo history never holds the window's action for it (see
+    /// `AppDelegate.undoKeyResponse(to:in:store:)`). That action stays behind in the
+    /// window's undo manager, and would otherwise spend the next ⌘Z from the list
+    /// restoring nothing.
+    private func undoDeletion(entryID: UUID?) async {
+        guard sourceFolderState == .ready, !isRestoringNote else { return }
+        let index = entryID.flatMap { id in deletionUndoStack.firstIndex { $0.id == id } }
+            ?? deletionUndoStack.indices.last
+        guard let index else { return }
+        let entry = deletionUndoStack.remove(at: index)
+        isRestoringNote = true
+        defer { isRestoringNote = false }
+
+        do {
+            let record = try await fileStore.restore(from: entry.trashedURL,
+                                                     to: entry.originalURL)
+            noteSelfInflictedWrite(record.url)
+            // A rescan during the move may already have found it.
+            let note = notesByURL[record.libraryKey] ?? Note(record: record)
+            if notesByURL[record.libraryKey] == nil {
+                allNotes = sorted(allNotes + [note])
+                notesByURL[record.libraryKey] = note
+            }
+            lastScanStamps[record.libraryKey] = record.changeStamp
+
+            // The note set has grown, so the filter starts over.
+            applyFilter(forceUncached: true)
+            if filteredNotes.contains(where: { $0 === note }) {
+                selectedNote = note
+                explicitSelectionToken += 1
+                Preferences.lastSelectedNotePath = record.url.path(percentEncoded: false)
+            }
+        } catch {
+            Self.log("Restore failed for \(entry.originalURL.lastPathComponent): \(error.localizedDescription)")
+            presentError(error, title: "The note could not be restored from the Trash.")
         }
-        if index + 1 < filteredNotes.count { return filteredNotes[index + 1] }
-        if index > 0 { return filteredNotes[index - 1] }
-        return nil
     }
 
     // MARK: - Per-Note Spell Checking

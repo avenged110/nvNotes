@@ -80,6 +80,9 @@ extension Notification.Name {
     /// pass, which it does not reliably do for a change raised from a `Commands` builder:
     /// the command then fires late, and a run of unanswered ⌘Rs comes due at once.
     static let nvNotesToggleRename = Notification.Name("nvNotesToggleRename")
+    /// Posted by View ▸ View as Markdown (Static) / View as Text. The open Markdown note's
+    /// editor switches to its other view — see `NoteEditorContainer.installViewModeBar`.
+    static let nvNotesToggleViewMode = Notification.Name("nvNotesToggleViewMode")
 }
 
 extension NoteStore {
@@ -171,6 +174,22 @@ private struct NoteCommands: Commands {
                     }
                 }
             }
+            .disabled(store.selectedNote == nil)
+
+            // "Convert to Markdown file" or "Convert to plain text file": always the format
+            // the selected note is NOT in. `noteFormatRevision` is read so the title is
+            // re-derived after a conversion — `Note` is not observable, and the selection
+            // is still the same object. With nothing selected the item is disabled and
+            // worded for the default case, so ⌥⌘C stays registered either way.
+            let convertTarget: NoteFileFormat = {
+                _ = store.noteFormatRevision
+                return store.selectedNote?.format.other ?? .markdown
+            }()
+            Button(convertTarget.convertMenuTitle) {
+                guard let note = store.selectedNote else { return }
+                Task { await store.convert(note, to: note.format.other) }
+            }
+            .keyboardShortcut("c", modifiers: [.command, .option])
             .disabled(store.selectedNote == nil)
 
             // Deselects the note and returns the keyboard to the search field. See
@@ -276,8 +295,23 @@ private struct NoteCommands: Commands {
         // The search field IS the toolbar (see 21.00 SearchField.swift), so the View
         // menu's stock "Hide Toolbar" and "Customize Toolbar…" items would offer to take
         // the app's primary control away and to rearrange a toolbar with one item in it.
-        // Replacing the group with nothing removes both.
-        EmptyCommandGroup(.toolbar)
+        // Replacing the group removes both, and what replaces them is the menu's one item
+        // of the app's own: the switch between a Markdown note's two views.
+        //
+        // ONE item whose title names the view it would switch TO, always present so ⇧⌘M
+        // stays registered, and disabled unless a Markdown note is open. The title and
+        // enablement are read from the store's observable state, so the menu is current
+        // whenever it is opened. The switch itself belongs to the editor, which is told
+        // by notification, as the Find items tell the find bar.
+        CommandGroup(replacing: .toolbar) {
+            let isMarkdownOpen = store.selectedNote?.isMarkdown == true
+            Button(isMarkdownOpen && store.isShowingStaticMarkdown
+                   ? "View as Text" : "View as Markdown (Static)") {
+                NotificationCenter.default.post(name: .nvNotesToggleViewMode, object: nil)
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(!isMarkdownOpen)
+        }
 
         // No help book, so no Help menu. Emptying the group is what stops SwiftUI putting
         // a populated Help menu back each time it rebuilds the menu bar; the AppDelegate
@@ -303,6 +337,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
     /// See 40.00 SettingsView.swift.
     private var settingsWindowController: SettingsWindowController?
 
+    /// ⌘Z restores deleted notes, most recent first, until a note is edited — see
+    /// `NoteStore.canUndoDeletion` — and ⌘Z and ⇧⌘Z do nothing at all while a Markdown
+    /// note shows its static view. See `undoKeyResponse(to:in:store:)`.
+    private func installDeletionUndoKey() {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // Not in the Settings window, which has no notes to restore or protect.
+            guard let store = AppDelegate.store,
+                  event.window?.delegate !== self?.settingsWindowController
+            else { return event }
+            switch Self.undoKeyResponse(to: event, in: event.window, store: store) {
+            case .pass:
+                return event
+            case .swallow:
+                return nil
+            case .restoreDeletion:
+                Task { await store.undoLastDeletion() }
+                return nil
+            }
+        }
+    }
+
+    /// What the undo key monitor does with a key press.
+    enum UndoKeyResponse: Equatable {
+        /// Passed on untouched, to the menu and the responder chain.
+        case pass
+        /// Taken, and nothing done: no undo, no restored note, no beep.
+        case swallow
+        /// Taken, and the most recent deletion restored.
+        case restoreDeletion
+    }
+
+    /// Decides what ⌘Z or ⇧⌘Z pressed in `window` does before the menu sees it. Every
+    /// other key, and any key in an alert or under a sheet — whose ⌘Z is about that, not
+    /// the library — is passed on.
+    ///
+    ///  - While a Markdown note shows its static view, both keys are swallowed: the view
+    ///    is read-only, so there is nothing in it to undo, and a note restored by a key
+    ///    that is meant to do nothing there would be a surprise. So too from the notes
+    ///    list, or with nothing holding the keyboard (under the loading spinner).
+    ///
+    ///    The exception is a text field being typed in — the search field, a note's name
+    ///    in the list — which has nothing to do with the view beside it: ⌘Z and ⇧⌘Z undo
+    ///    and redo its typing there as anywhere. Short of restoring a deleted note, which
+    ///    is not the field's to undo, and which a field's undo can reach (measured): a
+    ///    field's own history, once empty, hands undo on to the window's undo manager,
+    ///    where a deletion is recorded — and the search field keeps its typing in that
+    ///    manager to begin with. So what decides is the next step to be undone: the
+    ///    field's own, or failing one (an empty name) the window's.
+    ///  - Otherwise ⌘Z restores the most recent deletion once the standard undo has
+    ///    nothing left: the window's undo manager holds the latest deletion as Edit ▸ Undo
+    ///    Delete only until something else is registered above it, and the editor's
+    ///    history, which is its own, never holds one. So this acts only when whatever
+    ///    holds the keyboard has nothing to undo, and otherwise passes ⌘Z on untouched.
+    static func undoKeyResponse(to event: NSEvent, in window: NSWindow?, store: NoteStore) -> UndoKeyResponse {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard modifiers == .command || modifiers == [.command, .shift],
+              event.charactersIgnoringModifiers?.lowercased() == "z",
+              let window, !(window is NSPanel), window.attachedSheet == nil
+        else { return .pass }
+        if store.isStaticMarkdownOnScreen {
+            guard let editor = window.firstResponder as? NSTextView, editor.isFieldEditor else { return .swallow }
+            let isUndo = modifiers == .command
+            let next = [editor.undoManager, window.undoManager]
+                .compactMap { manager in isUndo ? manager?.undoActionName : manager?.redoActionName }
+                .first { !$0.isEmpty }
+            // Nothing named is nothing to undo: taken quietly rather than beeped at.
+            guard let next, next != NoteStore.deletionUndoActionName else { return .swallow }
+            return .pass
+        }
+        guard modifiers == .command, store.canUndoDeletion,
+              (window.firstResponder?.undoManager ?? window.undoManager)?.canUndo != true
+        else { return .pass }
+        return .restoreDeletion
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Defaults are registered in `nvNotesApp.init()`, which runs before this and before
         // anything can read a preference. Registering again here was a no-op — the
@@ -317,6 +426,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         // puts the emptied Help title back. MenuBarKit's HelpMenuRemover removes it at
         // launch and again after every rebuild.
         HelpMenuRemover.install()
+
+        installDeletionUndoKey()
+
+        // So the first switch to the static Markdown view is as quick as the rest. Mostly
+        // in the background; its short main-thread part waits until launch has settled.
+        if let store = Self.store { NoteMarkdownWarmUp.schedule(store: store) }
 
         Self.log("nvNotes launched")
     }

@@ -65,6 +65,17 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
     private let dateField = NSTextField(labelWithString: "")
     private let previewField = NSTextField(labelWithString: "")
 
+    /// The ".txt" / ".md" tag beneath the timestamp, beside the preview. Hidden when the
+    /// badge preference excludes this note's format.
+    private let badgeView = NoteRowBadgeView()
+
+    /// The preview's trailing edge: at the row's edge, or short of the badge. Exactly one
+    /// is active. Two constraints rather than one with a changing constant, and switched
+    /// rather than left to the badge's visibility, because a hidden view still takes part
+    /// in Auto Layout — a hidden badge must not cost the preview any width.
+    private var previewToEdgeConstraint: NSLayoutConstraint?
+    private var previewToBadgeConstraint: NSLayoutConstraint?
+
     // MARK: Displayed State
     //
     // Tracked so `configure` can skip unchanged assignments — an NSTextField invalidates
@@ -157,9 +168,27 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
         previewField.alignment = .natural
         previewField.translatesAutoresizingMaskIntoConstraints = false
 
+        // A fixed size (see `NoteRowBadgeView`), pinned to the row's trailing edge under
+        // the timestamp and centered on the preview's two-line block — so it is in the
+        // same place in every row, whatever its label, the title, or the preview. Only
+        // the preview's trailing edge answers to it; the row's height does not.
+        badgeView.translatesAutoresizingMaskIntoConstraints = false
+        badgeView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgeView.setContentHuggingPriority(.required, for: .horizontal)
+        badgeView.isHidden = true
+
         addSubview(titleField)
         addSubview(dateField)
         addSubview(previewField)
+        addSubview(badgeView)
+
+        let previewToEdge = previewField.trailingAnchor.constraint(
+            equalTo: trailingAnchor, constant: -(pad - labelInset))
+        let previewToBadge = previewField.trailingAnchor.constraint(
+            equalTo: badgeView.leadingAnchor,
+            constant: -(Preferences.rowPreviewToBadgeSpacing - labelInset))
+        previewToEdgeConstraint = previewToEdge
+        previewToBadgeConstraint = previewToBadge
 
         // Each frame below is expressed as the column its TEXT should land on, adjusted by
         // whatever the drawing cell takes back: `bezel` for the title (whose cell draws
@@ -177,10 +206,14 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
                 greaterThanOrEqualTo: titleField.trailingAnchor, constant: 4),
             dateField.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
 
+            // Flush with the timestamp's text above it, which sits `labelInset` inside
+            // its field.
+            badgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            badgeView.centerYAnchor.constraint(equalTo: previewField.centerYAnchor),
+
             previewField.leadingAnchor.constraint(equalTo: leadingAnchor,
                                                   constant: pad - labelInset),
-            previewField.trailingAnchor.constraint(equalTo: trailingAnchor,
-                                                   constant: -(pad - labelInset)),
+            previewToEdge,
             previewField.topAnchor.constraint(
                 equalTo: topAnchor,
                 constant: vpad + Preferences.rowTitleLineHeight + Preferences.rowTitleToPreviewSpacing),
@@ -198,7 +231,9 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
     // MARK: - Configuration
 
     /// Applies `note` to the row's labels, assigning only what actually changed.
-    func configure(note: Note) {
+    func configure(note: Note, badges: NoteBadgeVisibility) {
+        applyBadge(for: note, badges: badges)
+
         // Derived once, up front: used for both the change comparison and the display, so
         // the two can never disagree about what is shown.
         let dateText = NoteRowDateFormatter.string(for: note.modificationDate)
@@ -221,6 +256,26 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
         currentPreview = note.preview
     }
 
+    /// Shows, hides, or relabels the file-type badge. Separate from `configure` so a
+    /// change to the badge preference can be applied to the rows on screen without
+    /// reloading them.
+    func applyBadge(for note: Note, badges: NoteBadgeVisibility) {
+        let kind: NoteRowBadgeView.Kind = note.isMarkdown ? .markdown : .text
+        let isShown = badges.shows(kind)
+        if badgeView.kind != kind { badgeView.kind = kind }
+        if badgeView.isHidden == isShown {
+            badgeView.isHidden = !isShown
+            // Deactivated before the other is activated, so the two never both hold.
+            if isShown {
+                previewToEdgeConstraint?.isActive = false
+                previewToBadgeConstraint?.isActive = true
+            } else {
+                previewToBadgeConstraint?.isActive = false
+                previewToEdgeConstraint?.isActive = true
+            }
+        }
+    }
+
     // MARK: - Selected-Content Colors
 
     /// Forwards the row's background style to every label.
@@ -239,6 +294,7 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
         titleField.cell?.backgroundStyle = isEditingTitle ? .normal : backgroundStyle
         dateField.cell?.backgroundStyle = backgroundStyle
         previewField.cell?.backgroundStyle = backgroundStyle
+        badgeView.isOnEmphasizedBackground = backgroundStyle == .emphasized
     }
 
     // MARK: - Renaming
@@ -618,13 +674,200 @@ private final class NoteTitleFieldCell: NSTextFieldCell {
     }
 }
 
+// MARK: - NoteBadgeVisibility
+
+/// Which notes show a file-type badge in the list. Stored by raw value in
+/// `Preferences.noteBadgeVisibilityKey`, so reordering the cases cannot reinterpret what
+/// someone chose.
+///
+/// `.off` is never stored or offered: it is what the list uses when Settings' checkbox
+/// (`Preferences.showNoteBadgesKey`) is unchecked — see `effective(showing:)`.
+enum NoteBadgeVisibility: String, CaseIterable, Identifiable {
+    case off = "none"
+    case textOnly = "text"
+    case markdownOnly = "markdown"
+    case all
+
+    var id: String { rawValue }
+
+    /// The choices Settings' menu offers, in its order.
+    static let menuChoices: [NoteBadgeVisibility] = [.markdownOnly, .textOnly, .all]
+
+    /// What the list applies: this choice when badges are on, none when they are off. A
+    /// stored `.off` (hand-edited, or left from before the checkbox) reads as the default
+    /// choice, so checking the box always shows badges.
+    func effective(showing isOn: Bool) -> NoteBadgeVisibility {
+        guard isOn else { return .off }
+        return self == .off ? .markdownOnly : self
+    }
+
+    /// The choice as worded in Settings.
+    var title: String {
+        switch self {
+        case .all: return "all notes"
+        case .textOnly: return "text notes only"
+        case .markdownOnly: return "Markdown notes only"
+        case .off: return "no notes"
+        }
+    }
+
+    func shows(_ kind: NoteRowBadgeView.Kind) -> Bool {
+        switch self {
+        case .all: return true
+        case .textOnly: return kind == .text
+        case .markdownOnly: return kind == .markdown
+        case .off: return false
+        }
+    }
+}
+
+// MARK: - NoteRowBadgeView
+
+/// The file-type tag in a list row: ".txt" on brown or ".md" on blue, in white. It sits
+/// under the timestamp, to the right of the preview.
+///
+/// Drawn by hand rather than built from a text field with a background: the fill hugs
+/// the text more tightly than any control's own insets allow. It is the SAME size for
+/// both labels — the wider one's, with the narrower centered in it — so the badge, and
+/// the preview text that ends beside it, are in the same place in every row.
+///
+/// Shadows
+/// ───────
+/// The fill casts a soft drop shadow and the label a tighter one. Both are drawn in
+/// `draw(_:)`, into a layer of the badge's own that is redrawn only when the badge itself
+/// changes (`.onSetNeedsDisplay`): scrolling, selecting, and re-rendering the row around
+/// it composite the finished bitmap and blur nothing. The shadow needs room outside the
+/// fill, so the view is larger than the fill by `Preferences.rowBadgeShadowInsets` — and
+/// reports the fill as its alignment rectangle, so Auto Layout places and sizes the fill
+/// exactly as it did before there was a shadow.
+final class NoteRowBadgeView: NSView {
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var alignmentRectInsets: NSEdgeInsets { Preferences.rowBadgeShadowInsets }
+
+    /// The fill colors are dynamic, and the layer holds them as drawn.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    private static let fillShadow: NSShadow = {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 1.5
+        return shadow
+    }()
+
+    private static let labelShadow: NSShadow = {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        shadow.shadowBlurRadius = 0.5
+        return shadow
+    }()
+
+    enum Kind {
+        case text
+        case markdown
+
+        var label: String {
+            switch self {
+            case .text: return ".txt"
+            case .markdown: return ".md"
+            }
+        }
+
+        var fill: NSColor {
+            switch self {
+            case .text: return .systemBrown
+            case .markdown: return .systemBlue
+            }
+        }
+    }
+
+    var kind: Kind = .text {
+        didSet {
+            guard kind != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
+    /// True on a selected row. The fill is kept — it is what identifies the format — and
+    /// outlined, so the blue badge does not dissolve into a blue selection.
+    var isOnEmphasizedBackground = false {
+        didSet { if isOnEmphasizedBackground != oldValue { needsDisplay = true } }
+    }
+
+    /// The timestamp's size, a weight heavier so white-on-color stays legible this small.
+    private static let font = NSFont.systemFont(ofSize: Preferences.rowDateFontSize, weight: .semibold)
+
+    private static let attributes: [NSAttributedString.Key: Any] = [
+        .font: font, .foregroundColor: NSColor.white, .shadow: labelShadow
+    ]
+
+    /// Each label measured once; there are only two.
+    private static let labelSizes: [Kind: NSSize] = [
+        .text: (Kind.text.label as NSString).size(withAttributes: attributes),
+        .markdown: (Kind.markdown.label as NSString).size(withAttributes: attributes)
+    ]
+
+    /// The one size every badge has: the wider label's width, and a line of its type.
+    private static let badgeSize: NSSize = {
+        let widest = labelSizes.values.map(\.width).max() ?? 0
+        let tallest = labelSizes.values.map(\.height).max() ?? 0
+        return NSSize(width: ceil(widest) + Preferences.rowBadgeHorizontalPadding * 2,
+                      height: ceil(tallest))
+    }()
+
+    override var intrinsicContentSize: NSSize { Self.badgeSize }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = Preferences.rowBadgeCornerRadius
+        // The fill: the view less the room kept for its shadow.
+        let bounds = alignmentRect(forFrame: self.bounds)
+        let box = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        Self.fillShadow.set()
+        kind.fill.setFill()
+        box.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        if isOnEmphasizedBackground {
+            let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                       xRadius: radius, yRadius: radius)
+            NSColor.white.withAlphaComponent(0.75).setStroke()
+            outline.lineWidth = 1
+            outline.stroke()
+        }
+
+        let label = Self.labelSizes[kind] ?? .zero
+        (kind.label as NSString).draw(
+            at: NSPoint(x: bounds.minX + ((bounds.width - label.width) / 2).rounded(),
+                        y: bounds.minY + ((bounds.height - label.height) / 2).rounded()),
+            withAttributes: Self.attributes)
+    }
+
+    override func accessibilityLabel() -> String? {
+        kind == .markdown ? "Markdown note" : "Text note"
+    }
+}
+
 // MARK: - NoteRowDateFormatter
 
 /// Formats the trailing "last modified" stamp.
 ///
 /// Two formats, chosen by age: a time for today's notes, a date for everything else — so
 /// "2:41 PM" distinguishes today's notes from each other where a repeated "Aug 27, 2026"
-/// would not. Formatters are cached; this runs once per visible row on every reload.
+/// would not. Formatters are cached; this runs once per visible row on every reload. The
+/// rows on screen are re-dated when the day turns — see `NotesListView`.
 @MainActor
 enum NoteRowDateFormatter {
 
@@ -647,29 +890,21 @@ enum NoteRowDateFormatter {
     /// `Calendar.current.isDateInToday(_:)` measures at 4.9µs — three times what formatting
     /// costs — and ran once per visible row per reload. The answer changes at most once a
     /// day, so it is resolved into a pair of instants and the test becomes two
-    /// comparisons. `Calendar.current` is re-read when the window lapses (it is a
-    /// snapshot), so a locale/calendar/time-zone change is picked up at the next day
-    /// boundary.
+    /// comparisons. "Today" is `CurrentDay`'s, the same value that makes the list re-date
+    /// its rows at midnight, so the two cannot disagree about which day it is.
     private static var dayStart: Date = .distantFuture
     private static var dayEnd: Date = .distantPast
 
     static func string(for date: Date) -> String {
-        if date < dayStart || date >= dayEnd { refreshDayWindowIfNeeded(for: date) }
+        let today = CurrentDay.shared.today
+        if today != dayStart {
+            dayStart = today
+            dayEnd = Calendar.autoupdatingCurrent.date(byAdding: .day, value: 1, to: today) ?? today
+        }
 
         if date >= dayStart && date < dayEnd {
             return timeFormatter.string(from: date)
         }
         return dateFormatter.string(from: date)
-    }
-
-    /// Recomputes today's bounds only when the cached window has actually expired against
-    /// the clock, so an old note falling outside the window on every call does not rebuild
-    /// it each time.
-    private static func refreshDayWindowIfNeeded(for date: Date) {
-        let now = Date()
-        guard now < dayStart || now >= dayEnd else { return }
-        let calendar = Calendar.current
-        dayStart = calendar.startOfDay(for: now)
-        dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart
     }
 }

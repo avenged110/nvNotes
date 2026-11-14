@@ -60,9 +60,15 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
     /// look identical by the time `controlTextDidChange` runs.
     private var isRefusingCompletion = false
 
-    /// The SF Symbol currently in the field's search button, so the glyph is only swapped
-    /// when it actually changes. See `updateActionGlyph()`.
-    private var currentGlyphName = ""
+    /// What the person has typed into the field — the field's text WITHOUT any highlighted
+    /// completion — as of the last change. The state ⌘Z returns to, step by step.
+    ///
+    /// The field keeps its own typing history rather than the field editor's: AppKit's
+    /// typing undo records character ranges, and a completion inserted behind the cursor
+    /// shifts every one of them, so undoing replayed those ranges against the wrong text
+    /// and committed fragments of the suggestions into the query. See
+    /// `NoteSearchField.becomeFirstResponder()` and `registerTypingUndo(from:)`.
+    private var committedText = ""
 
     /// The last `store.explicitSelectionToken` this object acted on. Compared rather than
     /// merely observed, because the observation below fires for either of two properties
@@ -147,7 +153,7 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         item.paletteLabel = "Search"
         item.isNavigational = false
 
-        let field = NSSearchField()
+        let field = NoteSearchField()
         configure(field)
         field.translatesAutoresizingMaskIntoConstraints = false
         field.widthAnchor.constraint(
@@ -155,7 +161,6 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
 
         item.view = field
         self.field = field
-        updateActionGlyph()
         return item
     }
 
@@ -189,6 +194,7 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         // string in before the first paint, and the later bump then finds the field already
         // correct and returns at `applyDisplayText`'s equality guard.
         field.stringValue = displayText
+        committedText = displayText
     }
 
     /// What the field should be showing right now: the open note's title, or the query when
@@ -258,16 +264,11 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
 
         // Pushed in only when it differs: assigning stringValue resets the insertion point
         // to the end, which would disturb ordinary typing.
-        guard field.stringValue != text else {
-            updateActionGlyph()
-            return
-        }
+        guard field.stringValue != text else { return }
         isProgrammaticallyUpdating = true
         field.stringValue = text
         isProgrammaticallyUpdating = false
-        // The field's text just changed without a keystroke — a note was opened, created,
-        // or closed — and the glyph is a function of that text.
-        updateActionGlyph()
+        committedText = text
     }
 
     /// Puts the keyboard in the field and selects what is in it, so the next keystroke
@@ -306,9 +307,15 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         isDeletingText = false
         isRefusingCompletion = false
 
+        // Every change the person makes is one step ⌘Z can take back — refusing a
+        // completion included, which changes what is in the field but not what was typed,
+        // and so records nothing.
+        let previous = committedText
+        committedText = field.stringValue
+        if committedText != previous { registerTypingUndo(from: previous) }
+
         guard !field.stringValue.isEmpty else {
             store.closeSelectedNote()
-            updateActionGlyph()
             return
         }
 
@@ -323,12 +330,59 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
             applyCompletion(typed: typed, to: field)
         } else if wasRefusing {
             // The suggestion was turned down, so deselect — otherwise Return would mean
-            // "go to this note" while the glyph says it would create one. After the
+            // "go to this note" rather than "create this". After the
             // assignment above, since `searchText` re-runs the filter and it re-selects
             // the prefix match on its way through.
             store.select(nil)
         }
-        updateActionGlyph()
+    }
+
+    /// The field editor is shared by every text field in the window, so its undo is
+    /// handed back once the search field is done with it — the inline rename field relies
+    /// on it.
+    func controlTextDidEndEditing(_ obj: Notification) {
+        (obj.userInfo?["NSFieldEditor"] as? NSTextView)?.allowsUndo = true
+    }
+
+    // MARK: - Typing Undo
+
+    /// Records that the field held `previous` before the change just made, so ⌘Z — and
+    /// Edit ▸ Undo — puts it back.
+    ///
+    /// Registered with the window's undo manager, which is where Edit ▸ Undo looks while
+    /// the field has the keyboard. The field editor itself registers nothing here; see
+    /// `NoteSearchField.becomeFirstResponder()`.
+    private func registerTypingUndo(from previous: String) {
+        guard let undoManager = unsafe field?.window?.undoManager else { return }
+        undoManager.registerUndo(withTarget: self) { toolbar in
+            MainActor.assumeIsolated { toolbar.restoreTypedText(previous) }
+        }
+        undoManager.setActionName("Typing")
+    }
+
+    /// Puts `text` back in the field as what was typed — no completion is suggested, as
+    /// none is after a deletion — and refilters on it. Registers the inverse, which is
+    /// what makes Redo work.
+    private func restoreTypedText(_ text: String) {
+        guard let field else { return }
+        registerTypingUndo(from: committedText)
+        committedText = text
+
+        isProgrammaticallyUpdating = true
+        field.stringValue = text
+        isProgrammaticallyUpdating = false
+        if let editor = field.currentEditor() {
+            editor.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+        }
+
+        if text.isEmpty {
+            store.closeSelectedNote()
+        } else {
+            store.searchText = text
+            // The filter re-selects the prefix match, which the field would show as a
+            // completion. None is showing, so nothing is chosen — as after refusing one.
+            store.select(nil)
+        }
     }
 
     // MARK: - Autocomplete
@@ -385,15 +439,15 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
 
         let full = field.stringValue
         editor.selectedRange = NSRange(location: (full as NSString).length, length: 0)
+        // Accepting is as good as typing the rest: one step for ⌘Z.
+        let previous = committedText
+        committedText = full
+        registerTypingUndo(from: previous)
         store.searchText = full
-        updateActionGlyph()
         return true
     }
 
-    // MARK: - The Action Glyph
-    //
-    // The magnifying glass becomes a pencil exactly when Return would create a note rather
-    // than open one, so the glyph is never a beat behind the key.
+    // MARK: - Create or Open
 
     /// Whether Return, right now, would create a note.
     ///
@@ -412,59 +466,6 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         guard !title.isEmpty else { return false }
         return !store.allNotes.contains {
             $0.title.compare(title, options: .caseInsensitive) == .orderedSame
-        }
-    }
-
-    /// Puts the right symbol in the field's search button.
-    ///
-    /// `NSSearchFieldCell.searchButtonCell` is the supported way to reach the glyph;
-    /// replacing its image is all this needs, since the gesture it advertises is Return.
-    /// The image is a template, so AppKit tints it for the current appearance.
-    private func updateActionGlyph() {
-        guard let field,
-              let button = (field.cell as? NSSearchFieldCell)?.searchButtonCell else { return }
-
-        let creating = wouldCreateNote
-        let name = creating ? "note.text.badge.plus" : "magnifyingglass"
-        guard name != currentGlyphName else { return }
-        currentGlyphName = name
-
-        let image = NSImage(systemSymbolName: name,
-                            accessibilityDescription: creating ? "Create note" : "Search")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(
-                pointSize: Preferences.searchGlyphPointSize, weight: .regular))
-        image?.isTemplate = true
-        button.image = image
-        // Set for both states so the glyph does not revert to the stock magnifier for as
-        // long as the button is held down.
-        button.alternateImage = image
-
-        // On current macOS the glyph is drawn by a real NSButton subview, which copies the
-        // cell's image only when it next rebuilds — for an existing field, on a window key
-        // change. Without writing through to that subview, the pencil appeared only after
-        // switching away and back.
-        if let searchButton = liveSearchButton(in: field) {
-            searchButton.image = image
-            searchButton.alternateImage = image
-            searchButton.needsDisplay = true
-        }
-
-        field.needsDisplay = true
-    }
-
-    /// The NSButton subview currently drawing the field's search glyph, if the field has
-    /// one.
-    ///
-    /// Located by GEOMETRY, not name: `searchButtonRect(forBounds:)` says where the button
-    /// goes, and the subview in that rect is the one to write to. Nothing private is
-    /// touched; a future layout without a subview finds nothing here and the cell draws.
-    private func liveSearchButton(in field: NSSearchField) -> NSButton? {
-        guard let cell = field.cell as? NSSearchFieldCell else { return nil }
-        let target = cell.searchButtonRect(forBounds: field.bounds)
-        guard !target.isEmpty else { return nil }
-
-        return field.subviews.compactMap { $0 as? NSButton }.first {
-            $0.frame.intersects(target.insetBy(dx: 1, dy: 1))
         }
     }
 
@@ -500,8 +501,7 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
 
         case #selector(NSResponder.insertNewline(_:)):
             // Return on a title that does not exist creates it; on one that does, it moves
-            // the keyboard into the body. The test is `wouldCreateNote` — the same
-            // property the glyph is drawn from, so pencil and key never disagree — which
+            // the keyboard into the body. The test is `wouldCreateNote`, which
             // is false when there is no folder to create into, so Return then falls
             // through to the body rather than failing at the filesystem.
             if wouldCreateNote {
@@ -523,8 +523,12 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
                 return false
             }
             store.closeSelectedNote()
+            isProgrammaticallyUpdating = true
             field?.stringValue = ""
-            updateActionGlyph()
+            isProgrammaticallyUpdating = false
+            let previous = committedText
+            committedText = ""
+            if !previous.isEmpty { registerTypingUndo(from: previous) }
             return true
 
         case #selector(NSResponder.insertTab(_:)):
@@ -566,12 +570,32 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         window.makeFirstResponder(editor)
     }
 
-    private static func findEditor(in view: NSView?) -> NoteTextView? {
-        guard let view else { return nil }
-        if let editor = view as? NoteTextView { return editor }
+    /// The note body that is on screen: the editor, or — for a Markdown note showing its
+    /// static view — that view's text view. Hidden subtrees are skipped so the keyboard is
+    /// never sent to the editor while it is swapped out.
+    private static func findEditor(in view: NSView?) -> NSTextView? {
+        guard let view, !view.isHidden else { return nil }
+        if view is NoteTextView || view is NoteMarkdownTextView { return view as? NSTextView }
         for subview in view.subviews {
             if let found = findEditor(in: subview) { return found }
         }
         return nil
+    }
+}
+
+
+// MARK: - NoteSearchField
+
+/// The search field, keeping its own typing undo.
+final class NoteSearchField: NSSearchField {
+
+    /// Stops the field editor registering its own typing undo while it serves this field.
+    /// The field records what was typed itself (see `MainWindowToolbar.committedText`), and
+    /// two histories for one field would undo each other's steps. Handed back in
+    /// `MainWindowToolbar.controlTextDidEndEditing(_:)`.
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { (currentEditor() as? NSTextView)?.allowsUndo = false }
+        return became
     }
 }

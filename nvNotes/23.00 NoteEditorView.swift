@@ -117,12 +117,24 @@ struct NoteEditorView: View {
                                     checksSpelling: store.isSpellCheckingEnabled(for: note))
                 // The note's identity keys the representable, so selecting a different
                 // note builds a fresh editor — the undo stack, insertion point, and scroll
-                // position never carry across notes.
-                .id(note.id)
+                // position never carry across notes. Its format is in the key too: a
+                // conversion keeps the note but adds or removes the Markdown view bar,
+                // which is installed only when the editor is built. `noteFormatRevision`
+                // is read so a conversion re-evaluates this body at all — `Note` is not
+                // observable, and the selection is still the same object.
+                .id(EditorIdentity(noteID: note.id, isMarkdown: note.isMarkdown,
+                                   formatRevision: store.noteFormatRevision))
         } else {
             EmptyEditorPlaceholder()
         }
     }
+}
+
+/// What keys the editor: see `NoteEditorView.body`.
+private struct EditorIdentity: Hashable {
+    let noteID: UUID
+    let isMarkdown: Bool
+    let formatRevision: Int
 }
 
 // MARK: - EmptyEditorPlaceholder
@@ -181,7 +193,8 @@ private struct EmptyEditorPlaceholder: View {
 
 // MARK: - NoteEditorRepresentable
 
-private struct NoteEditorRepresentable: NSViewRepresentable {
+// Internal rather than private only so the tests can build its coordinator.
+struct NoteEditorRepresentable: NSViewRepresentable {
 
     let note: Note
     let store: NoteStore
@@ -237,6 +250,20 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         /// whole-note scan's cursor pointing at the same text. Nil means "rescan
         /// everything", which is what a programmatic replacement of the entire body needs.
         private var pendingEdit: (range: NSRange, delta: Int)?
+
+        /// The editor's undo history: the note's edits, and nothing else's.
+        ///
+        /// Its own, not the window's. Edit ▸ Undo acts on the undo manager of whatever
+        /// holds the keyboard, and every other view in the window — the notes list, the
+        /// search field, a Markdown note's static view — answers with the window's. Kept
+        /// there, the note's edits could be undone from any of them, including while the
+        /// editor is hidden behind the static view: the note changed on disk with nothing
+        /// on screen to show it (measured). Here, only the editor can reach them.
+        let editorUndoManager = UndoManager()
+
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            editorUndoManager
+        }
 
         func textView(_ textView: NSTextView,
                       shouldChangeTextIn affectedCharRange: NSRange,
@@ -449,7 +476,7 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         textView.isAutomaticLinkDetectionEnabled = false
         textView.displaysLinkToolTips = true
         textView.linkTextAttributes = [
-            .foregroundColor: NSColor.controlAccentColor,
+            .foregroundColor: Preferences.noteLinkColor,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand
         ]
@@ -551,6 +578,11 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         // 23.10 NoteFindBar.swift) and slides it down from under the toolbar, so the
         // container has to be the view this representable vends.
         let container = NoteEditorContainer(scrollView: scrollView, textView: textView)
+        // A Markdown note also gets the bar that switches between its text and its
+        // rendering. Decided once: the representable is rebuilt per note, and again when
+        // a note's format is converted (see `EditorIdentity`). See 23.20
+        // MarkdownView.swift.
+        if note.isMarkdown { container.installViewModeBar(store: store) }
         applyBodyAppearance(to: container)
         return container
     }
@@ -602,7 +634,9 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
     /// `MainView` reaches it too and has to be lifted back out. See
     /// `NoteEditorContainer.setBodyPinnedLight`.
     private func applyBodyAppearance(to container: NoteEditorContainer) {
-        container.scrollView.appearance = preferLightBody ? NSAppearance(named: .aqua) : nil
+        let appearance = preferLightBody ? NSAppearance(named: .aqua) : nil
+        container.scrollView.appearance = appearance
+        container.markdownPane?.scrollView.appearance = appearance
         container.setBodyPinnedLight(preferLightBody)
     }
 
@@ -644,7 +678,14 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         textView.string = note.body
         coordinator.isProgrammaticallyUpdating = false
 
-        let clampedLocation = min(previousSelection.location, (note.body as NSString).length)
+        // And moved back to the start of whatever character it lands inside: the new text
+        // can put an old offset between the two halves of an emoji or a base letter and
+        // its accent, where a caret cannot sit and typing would split the character.
+        let newText = note.body as NSString
+        var clampedLocation = min(previousSelection.location, newText.length)
+        if clampedLocation < newText.length {
+            clampedLocation = newText.rangeOfComposedCharacterSequence(at: clampedLocation).location
+        }
         textView.setSelectedRange(NSRange(location: clampedLocation, length: 0))
 
         // Wholly new content, so the whole note is rescanned.
@@ -654,6 +695,9 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         // The body under the find bar is no longer the body it searched. See
         // `NoteFindController.noteBodyReplaced()`.
         container.findController.noteBodyReplaced()
+
+        // Nor is a Markdown note's rendering a rendering of this text any more.
+        container.refreshMarkdownIfShowing()
 
         // The external content is a new baseline: undoing through it would restore text
         // that no longer matches the file.
@@ -671,6 +715,8 @@ private struct NoteEditorRepresentable: NSViewRepresentable {
         // Before the text view is unhooked: the controller observes it, and holds the
         // highlights that have to come off with it.
         container.findController.detach()
+        container.markdownPane?.cancel()
+        container.viewModeBar?.onModeChosen = nil
         coordinator.cancelLinkScan()
         container.textView.delegate = nil
         container.textView.store = nil
@@ -909,9 +955,12 @@ final class NoteTextView: NSTextView {
     override func mouseDown(with event: NSEvent) {
         // Resolved BEFORE `super`: the PRESS point is what names the link, and by the time
         // the tracking loop returns the pointer may be somewhere else entirely.
+        // Only the modifiers a person holds to change what a click MEANS. Caps Lock (and
+        // the function / numeric-pad flags) are in `deviceIndependentFlagsMask` too, and
+        // testing against that made every link dead while Caps Lock was on.
         let isPlainClick = recognizesHyperlinks
             && event.clickCount == 1
-            && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+            && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
         let pressedLink = isPlainClick
             ? link(at: convert(event.locationInWindow, from: nil))
             : nil

@@ -67,10 +67,6 @@ struct Preferences: Loggable {
     /// Point size of the text in the unified search field.
     static let searchFieldFontSize: CGFloat = 13
 
-    /// Point size of the search field's leading glyph — the magnifying glass, and the
-    /// pencil that replaces it when Return would create a note.
-    static let searchGlyphPointSize: CGFloat = 12
-
     /// Horizontal breathing room on each side of the note body text.
     static let bodyHorizontalInset: CGFloat = 15
 
@@ -189,8 +185,24 @@ struct Preferences: Loggable {
     /// prefix keeps preview construction O(1) per note.
     static let previewCharacterBudget: Int = 200
 
-    /// File extension nvNotes reads and writes. Plain text, exclusively.
+    /// File extension of a plain-text note — the format nvNotes creates unless Settings
+    /// says Markdown (see `newNoteFormat`).
     static let noteFileExtension = "txt"
+
+    /// File extension of a Markdown note. Read, edited, and renamed like any other note —
+    /// its body is plain text on disk — and additionally offered a rendered, read-only
+    /// view (see 23.20 MarkdownView.swift). Created by the app when Settings' "Create
+    /// new notes as" says so, or by File ▸ Convert to Markdown file.
+    static let markdownFileExtension = "md"
+
+    /// Largest Markdown note, in UTF-8 bytes, that is parsed on the main thread when its
+    /// static view is shown. Foundation's parser runs at about 1.6 s per MB (measured), so
+    /// this is roughly 13 ms — under a frame — and covers nearly every real note; anything
+    /// larger is parsed in the background and appears when ready.
+    static let markdownSynchronousParseByteLimit = 8_000
+
+    /// Every file extension that makes a file in the notes folder a note, lowercased.
+    static let supportedNoteFileExtensions: Set<String> = [noteFileExtension, markdownFileExtension]
 
     // MARK: - File Safety Limits
     //
@@ -256,13 +268,80 @@ struct Preferences: Loggable {
     // MARK: - Sidebar Status Bar
     //
     // A one-line readout docked beneath the notes list; see 22.20 SidebarStatusBar.swift.
-    static let statusBarHeight: CGFloat = 22
+    //
+    // The same height as a Markdown note's view-mode bar (`viewModeBarHeight`), which sits
+    // at the foot of the other column: the two read as one band across the window.
+    static let statusBarHeight: CGFloat = 26
     static let statusBarFontSize: CGFloat = 11
 
     /// Thickness of the rule along the TOP of the status bar. The bar is painted in the
     /// list's base color, so this line — not a color change — separates the two. A whole
     /// point, not a hairline, so it reads as a deliberate divider.
     static let statusBarDividerHeight: CGFloat = 1
+
+    /// How far the content of the two bottom bars — the sidebar's count and a Markdown
+    /// note's picker — sits ABOVE the center of its bar. One point less space above than
+    /// below: centered exactly, content in a bar at the very bottom of a window reads as
+    /// sitting low, because the window's edge below it is heavier than the rule above.
+    static let bottomBarContentLift: CGFloat = 1
+
+    /// Height of the bar beneath a Markdown note that holds the "View as" picker, not
+    /// counting its 1pt top rule. Defined AS the sidebar status bar's height so the two
+    /// bars, docked at the same edge of adjacent columns, always line up.
+    static let viewModeBarHeight: CGFloat = statusBarHeight
+
+    /// Space between the "View as" picker and the left and right ends of its bar.
+    static let viewModeBarHorizontalInset: CGFloat = 10
+
+    // MARK: - Row File-Type Badge
+    //
+    // The ".txt" / ".md" tag ahead of a row's timestamp. Its type size is the timestamp's
+    // (`rowDateFontSize`); these are the box drawn around it. See `NoteRowBadgeView`.
+
+    /// Space between the badge's text and the left and right edges of its fill.
+    static let rowBadgeHorizontalPadding: CGFloat = 3
+    /// Room around the badge's fill for its drop shadow, which falls downward: the view
+    /// is this much larger than the fill, and aligned by the fill (see
+    /// `NoteRowBadgeView.alignmentRectInsets`), so the shadow costs no layout.
+    static let rowBadgeShadowInsets = NSEdgeInsets(top: 1, left: 2, bottom: 3, right: 2)
+    /// Corner radius of the badge's fill.
+    static let rowBadgeCornerRadius: CGFloat = 3
+    /// Gap between the preview text and the badge to its right.
+    static let rowPreviewToBadgeSpacing: CGFloat = 6
+
+    // MARK: - Markdown Static View
+
+    /// Corner radius of the filled boxes in a Markdown note's static view — code blocks
+    /// and inline code.
+    static let markdownFillCornerRadius: CGFloat = 5
+
+    /// The color of a link in a note, in the editor and the static Markdown view alike.
+    ///
+    /// The accent color as it is on a light background; on a dark one, lightened toward
+    /// white, where the stock accent blue is hard to read as text. Dynamic, so it follows
+    /// the appearance of the view that draws it — including a note body pinned to light.
+    static let noteLinkColor = NSColor(name: nil) { appearance in
+        let accent = NSColor.controlAccentColor
+        guard appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua else { return accent }
+        return accent.blended(withFraction: 0.4, of: .white) ?? accent
+    }
+
+    /// Largest Markdown note, in UTF-8 bytes, the static view will render.
+    ///
+    /// Parsing, styling, and layout all run in the background and the hand-over to the
+    /// view takes milliseconds, so the app never stalls whatever the size; what grows is
+    /// the wait under the spinner and the memory. Measured in a Release build on 14 cores,
+    /// for the densest notes (a table, callout, and code block every kilobyte): a 5 MB
+    /// note is parsed and styled in about 3.4 s — in pieces, concurrently; see
+    /// `NoteMarkdownRenderer.renderNote` — and laid out in about 7 s, peaking near 500 MB.
+    /// Prose takes about half as long. Some 800,000 words of prose is where it stops.
+    static let markdownRenderByteLimit = 5 * 1024 * 1024
+
+    /// The widest an image is drawn in the static view: the note body's text width (the
+    /// window is a fixed size, so this is a constant), less a little so an image never
+    /// touches the scroller.
+    static let markdownMaxImageWidth: CGFloat =
+        windowWidth - sidebarWidth - 1 - bodyHorizontalInset * 2 - 16
 
     // MARK: - Empty-State Placeholder Metrics
     //
@@ -398,6 +477,9 @@ struct Preferences: Loggable {
         static let findIgnoreCase = "preferences.findIgnoreCase"
         static let findMatchMode = "preferences.findMatchMode"
         static let findShowsReplace = "preferences.findShowsReplace"
+        static let noteBadgeVisibility = "preferences.noteBadgeVisibility"
+        static let showNoteBadges = "preferences.showNoteBadges"
+        static let newNoteFormat = "preferences.newNoteFormat"
     }
 
     // Public key names, for @AppStorage call sites that bind directly to UserDefaults.
@@ -420,6 +502,22 @@ struct Preferences: Loggable {
     static let rememberLastSelectedAtLaunchKey = Keys.rememberLastSelectedAtLaunch
     static let rememberScrollPositionsKey = Keys.rememberScrollPositions
 
+    /// Which notes show a file-type badge in the list WHEN badges are on (see
+    /// `showNoteBadgesKey`). Holds a `NoteBadgeVisibility` raw value other than `.off`.
+    /// Read and written only through `@AppStorage` — the list observes it, so a change in
+    /// Settings shows at once — so it has no accessor.
+    static let noteBadgeVisibilityKey = Keys.noteBadgeVisibility
+
+    /// Whether the list shows file-type badges at all — the checkbox of Settings' "Show a
+    /// file type badge on" row. Off, no row is badged whatever `noteBadgeVisibilityKey`
+    /// holds; that choice is kept for when the checkbox goes back on. `@AppStorage` only.
+    static let showNoteBadgesKey = Keys.showNoteBadges
+
+    /// The format new notes are created in — Settings' "Create new notes as". Holds a
+    /// `NoteFileFormat` raw value. Written through `@AppStorage`; read through
+    /// `newNoteFormat` at the moment a note is created.
+    static let newNoteFormatKey = Keys.newNoteFormat
+
     // MARK: - Defaults Registration
     private static let _registeredDefaults: Void = {
         let defaultsToRegister: [String: Any] = [
@@ -438,10 +536,34 @@ struct Preferences: Loggable {
             // "Contains" — the only mode that finds a substring of a word.
             Keys.findMatchMode: NoteFindMatchMode.contains.rawValue,
             // Replace row hidden until asked for, so ⌘F opens a shallow bar.
-            Keys.findShowsReplace: false
+            Keys.findShowsReplace: false,
+            // Badges off, and — once turned on — on Markdown notes only: the minority
+            // format in most folders, so the badge marks the exception.
+            Keys.showNoteBadges: false,
+            Keys.noteBadgeVisibility: NoteBadgeVisibility.markdownOnly.rawValue,
+            // Plain text, the format nvNotes has always created.
+            Keys.newNoteFormat: NoteFileFormat.plainText.rawValue
         ]
+        // Before registering, so what it reads is only what was actually saved.
+        migrateBadgePreference()
         defaults.register(defaults: defaultsToRegister)
     }()
+
+    /// Carries a badge choice saved before the on/off switch existed — when "no notes"
+    /// was one of the menu's options — over to the two settings that replace it: "no
+    /// notes" becomes the checkbox off (and the menu its default), any other choice the
+    /// checkbox on with that choice kept. Runs once; a set checkbox means it has.
+    private static func migrateBadgePreference() {
+        guard defaults.object(forKey: Keys.showNoteBadges) == nil,
+              let raw = defaults.string(forKey: Keys.noteBadgeVisibility),
+              let saved = NoteBadgeVisibility(rawValue: raw) else { return }
+        if saved == .off {
+            defaults.removeObject(forKey: Keys.noteBadgeVisibility)
+            defaults.set(false, forKey: Keys.showNoteBadges)
+        } else {
+            defaults.set(true, forKey: Keys.showNoteBadges)
+        }
+    }
 
     /// Ensure the registration has run (force the static initializer). Non-private so
     /// the app delegate can explicitly ensure registration early during launch.
@@ -527,6 +649,14 @@ struct Preferences: Loggable {
             ensureDefaultsRegistered()
             setIfChanged(newValue.rawValue, forKey: Keys.findMatchMode)
         }
+    }
+
+    /// The format `NoteStore.createNote()` creates a note in. An unrecognized stored value
+    /// (a hand-edited default) falls back to plain text rather than failing creation.
+    static var newNoteFormat: NoteFileFormat {
+        ensureDefaultsRegistered()
+        let raw = defaults.string(forKey: Keys.newNoteFormat) ?? ""
+        return NoteFileFormat(rawValue: raw) ?? .plainText
     }
 
     /// Whether the find bar's replace row is showing. Persisted for the same reason the

@@ -43,17 +43,27 @@ struct ExternalEditor: Identifiable, Hashable {
     /// - Returns: nil if `url` is not an application bundle.
     init?(url: URL) {
         guard let bundle = Bundle(url: url), bundle.bundleIdentifier != nil else { return nil }
+        self.init(url: url, name: Self.displayName(of: bundle, at: url))
+    }
+
+    /// For a bundle already read (see `ExternalEditors.refresh()`, which reads them off
+    /// the main thread): only the icon is loaded here.
+    init(url: URL, name: String) {
         self.url = url
-        let info = bundle.localizedInfoDictionary ?? bundle.infoDictionary ?? [:]
-        let named = (info["CFBundleDisplayName"] as? String)
-            ?? (bundle.infoDictionary?["CFBundleName"] as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        self.name = named
+        self.name = name
         // `icon(forFile:)` returns the workspace's shared image; resized on a copy so the
         // shared one is left as it was.
         let icon = NSWorkspace.shared.icon(forFile: url.path).copy() as! NSImage
         icon.size = NSSize(width: 16, height: 16)
         self.icon = icon
+    }
+
+    /// The application's name as Finder shows it, without the `.app`.
+    static func displayName(of bundle: Bundle, at url: URL) -> String {
+        let info = bundle.localizedInfoDictionary ?? bundle.infoDictionary ?? [:]
+        return (info["CFBundleDisplayName"] as? String)
+            ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+            ?? url.deletingPathExtension().lastPathComponent
     }
 
     static func == (lhs: ExternalEditor, rhs: ExternalEditor) -> Bool { lhs.url == rhs.url }
@@ -86,24 +96,55 @@ final class ExternalEditors: Loggable {
             }
     }
 
+    /// The application list the current `installed` was built from. See `refresh()`.
+    private var lastApplicationURLs: [URL]?
+
+    /// Bumped per rebuild, so a slower, older one cannot overwrite a newer one's result.
+    private var refreshGeneration = 0
+
     /// Re-reads the Launch Services database.
+    ///
+    /// Runs at launch and on every app activation. Launch Services' list is compared
+    /// first, so an unchanged set of applications costs that one query (0.4 ms, measured).
+    /// When it HAS changed — which includes the first call — reading every application's
+    /// bundle for its identifier and name happens off the main thread: done inline it was
+    /// 49 ms for fourteen applications (measured), on the main thread, before the first
+    /// frame. Only the icons are loaded back here, for the handful that survive
+    /// de-duplication. `installed` is therefore empty for a moment after launch; it is
+    /// observable, and the menus built from it fill in when it lands.
     func refresh() {
+        let applications = NSWorkspace.shared.urlsForApplications(toOpen: UTType.plainText)
+        guard applications != lastApplicationURLs else { return }
+        lastApplicationURLs = applications
+
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let selfID = Bundle.main.bundleIdentifier
+        Task { @MainActor [weak self] in
+            let described = await Task.detached(priority: .utility) {
+                Self.describe(applications, excluding: selfID)
+            }.value
+            guard let self, self.refreshGeneration == generation else { return }
+            self.installed = described.map { ExternalEditor(url: $0.url, name: $0.name) }
+        }
+    }
+
+    /// One entry per distinct application among `applications`, sorted by name. Reads
+    /// bundles from disk; safe on any thread.
+    nonisolated private static func describe(_ applications: [URL],
+                                             excluding selfID: String?) -> [(url: URL, name: String)] {
         var seen = Set<String>()
-        var editors: [ExternalEditor] = []
-        for url in NSWorkspace.shared.urlsForApplications(toOpen: UTType.plainText) {
+        var editors: [(url: URL, name: String)] = []
+        for url in applications {
             // One entry per application: Launch Services lists every copy it knows of,
             // and a second copy of BBEdit in ~/Downloads is not a second editor.
-            guard let bundleID = Bundle(url: url)?.bundleIdentifier,
+            guard let bundle = Bundle(url: url), let bundleID = bundle.bundleIdentifier,
                   bundleID != selfID,
-                  seen.insert(bundleID).inserted,
-                  let editor = ExternalEditor(url: url) else { continue }
-            editors.append(editor)
+                  seen.insert(bundleID).inserted else { continue }
+            editors.append((url, ExternalEditor.displayName(of: bundle, at: url)))
         }
-        editors.sort {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-        installed = editors
+        editors.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return editors
     }
 
     // MARK: Opening

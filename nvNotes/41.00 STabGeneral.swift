@@ -1,8 +1,8 @@
 // MARK: - STabGeneral.swift
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
-// The Settings window's General tab: the notes-folder chooser, the note-appearance switch,
-// and the debug logging controls.
+// The Settings window's General tab: the notes-folder chooser, the new-note format and
+// file-type badge menus, the note-appearance switches, and the debug logging controls.
 //
 // The Debug Logging block — the toggle, its caption, and the Reveal/Clear buttons driven
 // by the log file's actual existence — is the shared `SettingsLoggingSection` from
@@ -36,6 +36,16 @@ struct STabGeneral: View, Loggable {
     private var rememberLastSelectedAtLaunch = true
     @AppStorage(Preferences.rememberScrollPositionsKey)
     private var rememberScrollPositions = false
+
+    @AppStorage(Preferences.noteBadgeVisibilityKey)
+    private var noteBadgeVisibility: NoteBadgeVisibility = .markdownOnly
+    @AppStorage(Preferences.showNoteBadgesKey)
+    private var showNoteBadges = false
+
+    /// Read by the store at the moment a note is created, so a change applies to the next
+    /// new note; existing notes keep their format.
+    @AppStorage(Preferences.newNoteFormatKey)
+    private var newNoteFormat: NoteFileFormat = .plainText
 
     @State private var isChoosingFolder = false
 
@@ -82,7 +92,7 @@ struct STabGeneral: View, Loggable {
                     }
                 }
 
-                Text("nvNotes reads and writes plain-text (.txt) files directly in this folder.")
+                Text("nvNotes reads and writes plain-text (.txt) and Markdown (.md) files directly in this folder.")
                     .font(.system(size: NSFont.smallSystemFontSize))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -118,6 +128,28 @@ struct STabGeneral: View, Loggable {
                 .padding(.top, SettingsMetrics.accessoryTopPadding)
             }
             .settingsCheckboxTitleAligned()
+
+            Divider()
+
+            // ── New Notes & Badges ───────────────────────────────────────────
+            // Pop-up rows, not checkbox rows — see `SettingsPickerRow` for how they sit on
+            // the same grid and rhythm as the checkboxes below.
+            SettingsPickerRow(title: "Create new notes as", selection: $newNoteFormat) {
+                ForEach(NoteFileFormat.allCases) { format in
+                    Text(format.settingsTitle).tag(format)
+                }
+            }
+
+            // A checkbox row with its menu beside the title: unchecked, no row is badged
+            // and the menu is disabled but keeps its choice. The list reads both keys
+            // through `@AppStorage`, so a change here shows in the rows at once.
+            SettingsTogglePickerRow(title: "Show a file type badge on",
+                                    isOn: $showNoteBadges,
+                                    selection: badgeChoice) {
+                ForEach(NoteBadgeVisibility.menuChoices) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }
 
             Divider()
 
@@ -157,6 +189,13 @@ struct STabGeneral: View, Loggable {
         .padding(SettingsMetrics.edgePadding)
     }
 
+    /// The badge menu's selection. A stored `.off` — which the menu no longer offers —
+    /// shows as the default choice rather than as a blank menu.
+    private var badgeChoice: Binding<NoteBadgeVisibility> {
+        Binding(get: { noteBadgeVisibility == .off ? .markdownOnly : noteBadgeVisibility },
+                set: { noteBadgeVisibility = $0 })
+    }
+
     /// Whether the remembered folder is currently unreachable, as opposed to simply
     /// not chosen.
     private var isFolderMissing: Bool { store.sourceFolderState == .missing }
@@ -175,5 +214,76 @@ struct STabGeneral: View, Loggable {
 
         await store.changeSourceFolder(to: chosen)
         Self.log("Notes folder changed to \(chosen.path(percentEncoded: false))")
+    }
+}
+
+// MARK: - SettingsPickerRow
+
+/// A title followed by a pop-up menu, laid out as one row of the tab's checkbox column.
+///
+/// Not a checkbox row, so its title is inset to line up with the checkbox TITLES around
+/// it. And a pop-up button is taller than a checkbox, while the stack spaces its rows by
+/// their frames — so laid out directly, the row sat further from its neighbors than they
+/// sit from each other. Its height is therefore taken from a hidden checkbox, and the real
+/// content is laid over that: the row occupies exactly a checkbox row's space, with the
+/// taller control centered on it.
+private struct SettingsPickerRow<Selection: Hashable, Choices: View>: View {
+    let title: String
+    @Binding var selection: Selection
+    @ViewBuilder let choices: () -> Choices
+
+    var body: some View {
+        Toggle(title, isOn: .constant(false))
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: .leading) {
+                HStack(alignment: .firstTextBaseline, spacing: SettingsMetrics.titleControlSpacing) {
+                    Text(title)
+                        .fixedSize(horizontal: true, vertical: false)
+                    // The visible title is beside it; this one is the accessibility label,
+                    // without the trailing colon a screen reader would speak.
+                    Picker(title.hasSuffix(":") ? String(title.dropLast()) : title,
+                           selection: $selection) {
+                        choices()
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .fixedSize()
+                .settingsCheckboxTitleAligned()
+            }
+    }
+}
+
+// MARK: - SettingsTogglePickerRow
+
+/// A checkbox whose title is followed by a pop-up menu that refines it — enabled only
+/// while the box is checked. Sized like `SettingsPickerRow`, and for the same reason: a
+/// hidden checkbox gives the row its height, so the taller pop-up does not open up the
+/// spacing between it and the checkbox rows around it. Not inset: its own checkbox
+/// occupies the column the other rows' checkboxes do.
+private struct SettingsTogglePickerRow<Selection: Hashable, Choices: View>: View {
+    let title: String
+    @Binding var isOn: Bool
+    @Binding var selection: Selection
+    @ViewBuilder let choices: () -> Choices
+
+    var body: some View {
+        Toggle(title, isOn: .constant(false))
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: .leading) {
+                HStack(alignment: .firstTextBaseline, spacing: SettingsMetrics.titleControlSpacing) {
+                    Toggle(title, isOn: $isOn)
+                        .fixedSize()
+                    Picker(title, selection: $selection) {
+                        choices()
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!isOn)
+                }
+                .fixedSize()
+            }
     }
 }

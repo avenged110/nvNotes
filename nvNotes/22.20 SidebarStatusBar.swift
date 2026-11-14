@@ -7,7 +7,7 @@
 // would permanently half-cover the last row. As a sibling it takes its own height and the
 // scroll content ends cleanly above it.
 //
-// The count is of NOTES IN THE FOLDER — every .txt file the scan found — not the visible
+// The count is of NOTES IN THE FOLDER — every note file the scan found — not the visible
 // rows: a search narrows the list without changing how many notes exist. Live updates
 // come from `allNotes` being observable and republished by every scan.
 //
@@ -34,6 +34,8 @@ struct SidebarStatusBar: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                // Lifted off dead center; see `Preferences.bottomBarContentLift`.
+                .offset(y: -Preferences.bottomBarContentLift)
         }
         .frame(height: Preferences.statusBarHeight + Preferences.statusBarDividerHeight)
         .background(Color(NSColor.alternatingContentBackgroundColors[0]))

@@ -147,10 +147,17 @@ enum NoteReadOnlyReason: Sendable, Equatable {
 /// One note as it exists on disk, in a form that can cross an actor boundary.
 ///
 /// Produced by `NoteFileStore` and consumed on the main actor to create or refresh a
-/// `Note`. Deliberately carries no derived state — the lowercased search bytes and the
-/// row preview are computed on the main actor when the `Note` is built, so the disk
-/// actor never spends time on presentation concerns and never has to be kept in step
-/// with them.
+/// `Note`. It carries two derived values, both because computing them on the main actor
+/// was measured to stall it at library scale (twenty thousand notes, optimized build):
+///
+///   - `libraryKey`, the canonical form of `url` the store files notes under — 325 ms to
+///     derive for every record, which a rescan did on every app activation.
+///   - `preview`, the list row's summary — 400 ms for every note the launch scan delivers
+///     at once.
+///
+/// Both are pure functions of the record's own fields, computed where the record is
+/// built, off the main actor. The lowercased search bytes are NOT carried: they are
+/// built on demand, and only when a search actually runs.
 struct NoteFileRecord: Sendable, Equatable {
     /// Location of the backing `.txt` file. Also the note's identity: two notes in one
     /// folder cannot share a filename, so this is unique by construction and survives
@@ -183,6 +190,16 @@ struct NoteFileRecord: Sendable, Equatable {
     /// it verify that rather than assume it.
     let isMetadataOnly: Bool
 
+    /// `NoteFileStore.libraryKey(for: url)`: the key this record's note is filed under in
+    /// the store's by-URL maps. Always that function's value — never anything else — so a
+    /// key taken from a record and one computed from a URL agree by construction.
+    let libraryKey: URL
+
+    /// The list-row preview of `body`, or nil when the record's body is not the note's
+    /// (a metadata-only record) or was never meant to be applied (a write's echo). A nil
+    /// preview is computed from the body by whoever needs it. See `Note.makePreview`.
+    let preview: String?
+
     /// Written out rather than left to the memberwise initializer purely so the two new
     /// members can carry defaults: a `let` with an inline default is EXCLUDED from the
     /// memberwise initializer, so it could not then be supplied by the reading path.
@@ -193,7 +210,9 @@ struct NoteFileRecord: Sendable, Equatable {
          fileSize: Int,
          encoding: NoteTextEncoding = .utf8,
          readOnlyReason: NoteReadOnlyReason? = nil,
-         isMetadataOnly: Bool = false) {
+         isMetadataOnly: Bool = false,
+         libraryKey: URL? = nil,
+         preview: String? = nil) {
         self.url = url
         self.title = title
         self.body = body
@@ -202,6 +221,8 @@ struct NoteFileRecord: Sendable, Equatable {
         self.encoding = encoding
         self.readOnlyReason = readOnlyReason
         self.isMetadataOnly = isMetadataOnly
+        self.libraryKey = libraryKey ?? NoteFileStore.libraryKey(for: url)
+        self.preview = preview
     }
 
     /// Cheap change probe used by the rescan diff. Two records for the same URL with an
@@ -244,6 +265,16 @@ final class Note: Identifiable {
     /// round-trip; the editor is put into a read-only state to match, and the store
     /// refuses the write besides.
     var isEditable: Bool { readOnlyReason == nil }
+
+    /// Whether the backing file is Markdown (`.md`) rather than plain text. Decided by the
+    /// extension alone. A rename keeps the extension; only File ▸ Convert to… changes it
+    /// (see `NoteStore.convert(_:to:)`).
+    var isMarkdown: Bool {
+        url.pathExtension.lowercased() == Preferences.markdownFileExtension
+    }
+
+    /// The note's file format, as decided by `isMarkdown`.
+    var format: NoteFileFormat { isMarkdown ? .markdown : .plainText }
 
     // MARK: Announcements
     //
@@ -340,7 +371,7 @@ final class Note: Identifiable {
         self.modificationDate = record.modificationDate
         self.encoding = record.encoding
         self.readOnlyReason = record.readOnlyReason
-        self.preview = Note.makePreview(from: record.body)
+        self.preview = record.preview ?? Note.makePreview(from: record.body)
         // Neither byte cache is built here — both are on demand. See their declarations.
         self.cachedTitleBytes = nil
         self.cachedBodyBytes = nil
@@ -374,7 +405,7 @@ final class Note: Identifiable {
         if bodyChanged {
             body = record.body
             cachedBodyBytes = nil
-            preview = Note.makePreview(from: record.body)
+            preview = record.preview ?? Note.makePreview(from: record.body)
         }
         if titleChanged || bodyChanged { resetSearchCursors() }
     }
@@ -390,7 +421,11 @@ final class Note: Identifiable {
         // other two and leave the in-memory body describing a file that will never be
         // written to match it.
         guard isEditable else { return }
-        guard newBody != body else { return }
+        // Compared code unit for code unit, not with `==`: Swift's string equality is
+        // canonical equivalence, so an edit that only changed a character's normalization
+        // ("é" retyped as "e" + combining accent) compared equal, was dropped here, and
+        // never reached the file.
+        guard !newBody.utf8.elementsEqual(body.utf8) else { return }
         body = newBody
         cachedBodyBytes = nil
         preview = Note.makePreview(from: newBody)
@@ -473,5 +508,46 @@ final class Note: Identifiable {
             out.append(character)
         }
         return out
+    }
+}
+
+// MARK: - NoteFileFormat
+
+/// The two formats a note's file can have. Its raw value is the file extension, which is
+/// also how the choice is stored in `Preferences.newNoteFormatKey` — so reordering the
+/// cases cannot reinterpret what someone chose.
+enum NoteFileFormat: String, CaseIterable, Identifiable, Sendable {
+    // In the order Settings lists them.
+    case plainText = "txt"
+    case markdown = "md"
+
+    var id: String { rawValue }
+
+    /// The extension a file in this format is given, lowercased and without its dot.
+    var fileExtension: String {
+        switch self {
+        case .plainText: return Preferences.noteFileExtension
+        case .markdown: return Preferences.markdownFileExtension
+        }
+    }
+
+    /// The other format — what File ▸ Convert to… turns a note of this one into.
+    var other: NoteFileFormat { self == .plainText ? .markdown : .plainText }
+
+    /// The choice as worded in Settings' "Create new notes as" menu.
+    var settingsTitle: String {
+        switch self {
+        case .plainText: return "plain text (.txt) files"
+        case .markdown: return "Markdown (.md) files"
+        }
+    }
+
+    /// "Convert to …" for a note currently in the OTHER format — the wording shared by
+    /// the File menu and the list's contextual menu.
+    var convertMenuTitle: String {
+        switch self {
+        case .plainText: return "Convert to plain text file"
+        case .markdown: return "Convert to Markdown file"
+        }
     }
 }

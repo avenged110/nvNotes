@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Every filesystem operation nvNotes performs, isolated to one actor.
 //
-// A note IS a .txt file in a folder the person chose, its title IS the filename, and
+// A note IS a .txt (or .md) file in a folder the person chose, its title IS the filename, and
 // there is no database, index, or sidecar. Anything that edits those files — nvNotes, a
 // text editor, Finder, a shell script — edits the library directly, and the app follows
 // along (see 12.00 FolderMonitor.swift).
@@ -31,6 +31,9 @@ enum NoteFileStoreError: Error, LocalizedError {
     case accessDenied(URL)
     case titleEmpty
     case nameAlreadyExists(String)
+    /// A format conversion would land on a file that already exists: the title, in the
+    /// format converted to.
+    case convertedNameExists(String, NoteFileFormat)
     /// The note is one nvNotes will not write back — see `NoteReadOnlyReason`.
     case notEditable(NoteReadOnlyReason)
     /// The edited text contains characters the file's own encoding cannot represent, so
@@ -49,6 +52,9 @@ enum NoteFileStoreError: Error, LocalizedError {
             return "A note's title cannot be empty."
         case .nameAlreadyExists(let name):
             return "A note named \"\(name)\" already exists in this folder."
+        case .convertedNameExists(let name, let format):
+            let kind = format == .markdown ? "A Markdown" : "A plain text"
+            return "\(kind) note named \"\(name)\" already exists in this folder."
         case .notEditable(let reason):
             return reason.message
         case .unrepresentableInFileEncoding(let name):
@@ -99,13 +105,18 @@ actor NoteFileStore: Loggable {
         let title: String
         let modified: Date
         let size: Int
+        /// `libraryKey(for: url)`, derived once here and handed on in every record.
+        let key: URL
 
-        /// The record for this file once its contents have been decoded.
+        /// The record for this file once its contents have been decoded. The preview is
+        /// built here too, so on the scan path it is built off the main actor.
         func record(decoded: DecodedNoteText) -> NoteFileRecord {
             NoteFileRecord(url: url, title: title, body: decoded.text,
                            modificationDate: modified, fileSize: size,
                            encoding: decoded.encoding,
-                           readOnlyReason: decoded.readOnlyReason)
+                           readOnlyReason: decoded.readOnlyReason,
+                           libraryKey: key,
+                           preview: Note.makePreview(from: decoded.text))
         }
 
         /// The record for a file the scan found unchanged and did not open. See
@@ -113,7 +124,8 @@ actor NoteFileStore: Loggable {
         var metadataOnlyRecord: NoteFileRecord {
             NoteFileRecord(url: url, title: title, body: "",
                            modificationDate: modified, fileSize: size,
-                           isMetadataOnly: true)
+                           isMetadataOnly: true,
+                           libraryKey: key)
         }
     }
 
@@ -121,13 +133,14 @@ actor NoteFileStore: Loggable {
     ///
     /// Case-insensitive on the extension: a file saved as ".TXT" is still a note.
     nonisolated static func noteStub(at url: URL) -> NoteStub? {
-        guard url.pathExtension.lowercased() == Preferences.noteFileExtension else { return nil }
+        guard Preferences.supportedNoteFileExtensions.contains(url.pathExtension.lowercased()) else { return nil }
         guard let values = try? url.resourceValues(forKeys: scanResourceKeySet),
               values.isRegularFile == true else { return nil }
         return NoteStub(url: url,
                         title: Self.title(ofFileAt: url),
                         modified: values.contentModificationDate ?? .distantPast,
-                        size: values.fileSize ?? 0)
+                        size: values.fileSize ?? 0,
+                        key: Self.libraryKey(for: url))
     }
 
     deinit {
@@ -281,7 +294,7 @@ actor NoteFileStore: Loggable {
 
     // MARK: - Scanning
 
-    /// Reads every `.txt` file in the source folder and returns one record per note.
+    /// Reads every note file (`.txt`, `.md`) in the source folder and returns one record per note.
     ///
     /// - Parameter unchanged: Change stamps from the previous scan, keyed by
     ///   `libraryKey(for:)`. Any file whose modification date and size both match its
@@ -301,7 +314,17 @@ actor NoteFileStore: Loggable {
     /// Safe to parallelize because `decodeText` is `nonisolated static` over `Sendable`
     /// inputs and every record is `Sendable`. Record ORDER is irrelevant: `NoteStore.rescan`
     /// files each record by URL and sorts the result into display order regardless.
-    func scan(unchanged: [URL: NoteFileRecord.ChangeStamp]) async throws -> [NoteFileRecord] {
+    ///
+    /// NOT `async`, and that is load-bearing. An actor is only serialized between its
+    /// suspension points, and this method used to have one — it awaited a task group for
+    /// the concurrent decode. Any other call could run on the actor during that wait, so a
+    /// note created, renamed, or deleted while a large scan was decoding was missing from
+    /// (or stale in) the records the scan then returned, and `NoteStore.rescan` reconciled
+    /// the library against them: the note just created vanished from the list with its
+    /// editor, and what had been typed into it was never written. The decode is therefore
+    /// fanned out with `concurrentPerform`, which parallelizes without suspending, so the
+    /// header's claim — a rescan cannot interleave with a write — holds for every scan.
+    func scan(unchanged: [URL: NoteFileRecord.ChangeStamp]) throws -> [NoteFileRecord] {
         guard let folder = sourceFolder else { throw NoteFileStoreError.noSourceFolder }
 
         let contents = try fileManager.contentsOfDirectory(
@@ -325,7 +348,7 @@ actor NoteFileStore: Loggable {
             // Unchanged since the last scan — report the stamp and skip the read. Looked
             // up by canonical key, since the enumerated URL can differ in Unicode
             // composition alone (see `libraryKey(for:)`).
-            if let previous = unchanged[Self.libraryKey(for: url)],
+            if let previous = unchanged[stub.key],
                previous.modificationDate == stub.modified,
                previous.fileSize == stub.size {
                 records.append(stub.metadataOnlyRecord)
@@ -343,20 +366,21 @@ actor NoteFileStore: Loggable {
             return records
         }
 
-        records.reserveCapacity(records.count + pending.count)
-        await withTaskGroup(of: [NoteFileRecord].self) { group in
-            var index = 0
-            while index < pending.count {
-                let chunk = Array(pending[index..<min(index + Self.scanChunkSize,
-                                                      pending.count)])
-                // Chunked rather than one task per file: the group would otherwise create
-                // a task per note — twenty thousand of them at launch — and the
-                // per-task overhead would swamp the decode it is meant to parallelize.
-                group.addTask { chunk.map(NoteFileStore.read) }
-                index += Self.scanChunkSize
-            }
-            for await decoded in group { records.append(contentsOf: decoded) }
+        // Chunked rather than one iteration per file: the per-iteration overhead would
+        // otherwise swamp the decode it is meant to parallelize at twenty thousand notes.
+        let chunkSize = Self.scanChunkSize
+        // An immutable copy for the concurrent closure to read.
+        let stubs = pending
+        let chunkCount = (stubs.count + chunkSize - 1) / chunkSize
+        let decoded = Mutex<[NoteFileRecord]>([])
+        decoded.withLock { $0.reserveCapacity(stubs.count) }
+        DispatchQueue.concurrentPerform(iterations: chunkCount) { chunk in
+            let start = chunk * chunkSize
+            let batch = stubs[start..<min(start + chunkSize, stubs.count)].map(Self.read)
+            // One short append per chunk; the decoding above is outside the lock.
+            decoded.withLock { $0.append(contentsOf: batch) }
         }
+        records.append(contentsOf: decoded.withLock { $0 })
         return records
     }
 
@@ -479,8 +503,14 @@ actor NoteFileStore: Loggable {
         // and recording that stamp as ours would make the next scan skip the file and hide
         // that edit. Metadata only: decoding the whole file back just to keep two numbers
         // was needless work on every debounced write of a large note.
+        //
+        // No writing option: this is an ordinary save of the same document. `.forReplacing`
+        // means "this file is being swapped for a DIFFERENT one", and tells every other
+        // process presenting the file — another editor that has it open, a sync service —
+        // to treat that as a deletion, which can make it close the document. A rename's
+        // destination does take `.forReplacing`; see `coordinatedMove`.
         var stamp: NoteFileRecord.ChangeStamp?
-        try coordinated(writingTo: url, options: .forReplacing) { target in
+        try coordinated(writingTo: url, options: []) { target in
             try Self.replaceContents(of: target, with: data)
             // Re-asserted because the replace above does not carry the attribute across.
             Self.writeDeclaredTextEncoding(profile.encoding, to: target)
@@ -560,7 +590,7 @@ actor NoteFileStore: Loggable {
     /// `.withoutOverwriting` makes the create itself fail if the name was taken in the
     /// interval, and the loop tries the next suffix — no `fileExists`-then-`.atomic` race
     /// that could clobber a file appearing in the window.
-    func createNote(title: String) throws -> NoteFileRecord {
+    func createNote(title: String, format: NoteFileFormat = .plainText) throws -> NoteFileRecord {
         guard let folder = sourceFolder else { throw NoteFileStoreError.noSourceFolder }
 
         let base = Self.sanitize(title: title)
@@ -571,7 +601,12 @@ actor NoteFileStore: Loggable {
         var lastError: (any Error)?
 
         for suffix in 1...Preferences.uniqueNameAttemptLimit {
-            let candidate = Self.candidateURL(forTitle: base, suffix: suffix, in: folder)
+            let candidate = Self.candidateURL(forTitle: base, suffix: suffix, in: folder,
+                                              fileExtension: format.fileExtension)
+            // A title is one name whatever the format behind it: with "Ideas.md" in the
+            // folder, a new "Ideas.txt" would be a second note called "Ideas". Treated as
+            // taken, exactly as an existing "Ideas.txt" is below.
+            if siblingFormatExists(for: candidate) { continue }
             do {
                 try coordinated(writingTo: candidate, options: []) { target in
                     try data.write(to: target, options: .withoutOverwriting)
@@ -623,7 +658,11 @@ actor NoteFileStore: Loggable {
         let sanitized = Self.sanitize(title: newTitle)
         guard !sanitized.isEmpty else { throw NoteFileStoreError.titleEmpty }
 
-        let destination = Self.candidateURL(forTitle: sanitized, suffix: 1, in: folder)
+        // The note keeps its own format: renaming "Ideas.md" must never turn it into
+        // "Ideas.txt". Lowercased, so a ".TXT" is still normalized to ".txt" on rename as
+        // it always was.
+        let destination = Self.candidateURL(forTitle: sanitized, suffix: 1, in: folder,
+                                            fileExtension: url.pathExtension.lowercased())
 
         // Byte-identical path: genuinely nothing to do.
         if destination.standardizedFileURL == url.standardizedFileURL {
@@ -632,6 +671,15 @@ actor NoteFileStore: Loggable {
         }
 
         let destinationExists = fileManager.fileExists(atPath: destination.path(percentEncoded: false))
+
+        // The same title in the OTHER format is a collision too — see `createNote`. Not
+        // when the title is unchanged but for its case: a pair that already shares a title
+        // (both files were put there by something else) may still have its case corrected.
+        let isCaseOnlyChange = Self.title(ofFileAt: url)
+            .compare(sanitized, options: .caseInsensitive) == .orderedSame
+        if !isCaseOnlyChange, siblingFormatExists(for: destination) {
+            throw NoteFileStoreError.nameAlreadyExists(sanitized)
+        }
 
         if destinationExists {
             guard Self.isSameFile(url, destination) else {
@@ -664,18 +712,103 @@ actor NoteFileStore: Loggable {
         return record
     }
 
+    /// Whether a note with `url`'s title exists in one of the OTHER supported formats —
+    /// "Ideas.md" for "Ideas.txt", and the reverse.
+    ///
+    /// A check, not a reservation: a file that appears between this and the write is not
+    /// caught, and does not need to be. Two notes sharing a title in different formats is
+    /// a state the app tolerates (a folder can arrive that way); this only keeps the app
+    /// from being the one to create it.
+    private func siblingFormatExists(for url: URL) -> Bool {
+        let own = url.pathExtension.lowercased()
+        let stem = url.deletingPathExtension()
+        return Preferences.supportedNoteFileExtensions.contains { other in
+            other != own && fileManager.fileExists(
+                atPath: stem.appendingPathExtension(other).path(percentEncoded: false))
+        }
+    }
+
+    /// Converts the note at `url` to `format` by giving its file that format's extension,
+    /// returning its record at the new location.
+    ///
+    /// Only the name changes. Both formats are plain text on disk, so the bytes, their
+    /// encoding, and the title are carried over exactly; it is a move, not a rewrite. A
+    /// note already in `format` (whatever its extension's case) is left alone.
+    ///
+    /// A file already holding the destination name is an error, never overwritten — the
+    /// app tolerates a folder that arrives with "Ideas.txt" and "Ideas.md" side by side,
+    /// and converting one onto the other would destroy a note. The move itself refuses an
+    /// existing destination too, so a file appearing after the check is not clobbered.
+    func convert(url: URL, to format: NoteFileFormat) throws -> NoteFileRecord {
+        guard sourceFolder != nil else { throw NoteFileStoreError.noSourceFolder }
+        guard isInsideSourceFolder(url) else {
+            throw NoteFileStoreError.outsideSourceFolder(url)
+        }
+
+        let own = url.pathExtension.lowercased()
+        if own == format.fileExtension {
+            guard let record = reread(url: url) else { throw NoteFileStoreError.accessDenied(url) }
+            return record
+        }
+
+        let destination = url.deletingPathExtension().appendingPathExtension(format.fileExtension)
+        if fileManager.fileExists(atPath: destination.path(percentEncoded: false)) {
+            throw NoteFileStoreError.convertedNameExists(Self.title(ofFileAt: url), format)
+        }
+        try coordinatedMove(from: url, to: destination)
+
+        // Re-asserted at the new name, as a rename does: the flag is per name.
+        Self.hideFilenameExtension(at: destination)
+
+        guard let record = reread(url: destination) else {
+            throw NoteFileStoreError.accessDenied(destination)
+        }
+        Self.log("Converted note \(record.title) to .\(format.fileExtension)")
+        return record
+    }
+
     /// Moves the note at `url` to the Trash.
     ///
     /// `trashItem` rather than `removeItem`: deleting a note is not the app's to make
     /// irreversible.
-    func delete(url: URL) throws {
+    ///
+    /// Returns where the note now is in the Trash, so the deletion can be undone (see
+    /// `restore(from:to:)`), or nil if the system did not say.
+    @discardableResult
+    func delete(url: URL) throws -> URL? {
         guard isInsideSourceFolder(url) else {
             throw NoteFileStoreError.outsideSourceFolder(url)
         }
+        var trashedURL: URL?
         try coordinated(writingTo: url, options: .forDeleting) { target in
-            try unsafe fileManager.trashItem(at: target, resultingItemURL: nil)
+            var resulting: NSURL?
+            try unsafe fileManager.trashItem(at: target, resultingItemURL: &resulting)
+            trashedURL = resulting as URL?
         }
         Self.log("Trashed note \(url.lastPathComponent)")
+        return trashedURL
+    }
+
+    /// Moves a note trashed by `delete(url:)` back to `url`, where it was, undoing the
+    /// deletion.
+    ///
+    /// Refused if a note of that title — in either format — has since taken its place;
+    /// the move never replaces anything.
+    func restore(from trashedURL: URL, to url: URL) throws -> NoteFileRecord {
+        guard isInsideSourceFolder(url) else {
+            throw NoteFileStoreError.outsideSourceFolder(url)
+        }
+        let title = url.deletingPathExtension().lastPathComponent
+        if fileManager.fileExists(atPath: url.path(percentEncoded: false))
+            || siblingFormatExists(for: url) {
+            throw NoteFileStoreError.nameAlreadyExists(title)
+        }
+        try coordinatedMove(from: trashedURL, to: url)
+        guard let record = reread(url: url) else {
+            throw NoteFileStoreError.accessDenied(url)
+        }
+        Self.log("Restored note \(url.lastPathComponent) from the Trash")
+        return record
     }
 
     // MARK: - Helpers
@@ -785,7 +918,7 @@ actor NoteFileStore: Loggable {
         return result == 0
     }
 
-    /// Hides the `.txt` extension in the Finder, so a folder of notes reads as "Meeting
+    /// Hides the note's extension in the Finder, so a folder of notes reads as "Meeting
     /// Tuesday", not "Meeting Tuesday.txt". Applied only to files this app creates or
     /// renames. Best-effort: a volume that will not record the flag is not a reason to
     /// fail a write.
@@ -1134,7 +1267,10 @@ actor NoteFileStore: Loggable {
         if let literal = profile.lineEnding.literal,
            literal != "\n" || text.utf8.contains(UInt8(ascii: "\r")) {
             var out = String()
-            out.reserveCapacity(text.count + text.count / 8)
+            // Sized in UTF-8 bytes, which is what a String's capacity counts: `count` would
+            // walk every grapheme of the note just to size a buffer.
+            let byteCount = text.utf8.count
+            out.reserveCapacity(byteCount + byteCount / 8)
             var previousWasCR = false
             for scalar in text.unicodeScalars {
                 if scalar == "\r" {
@@ -1178,7 +1314,7 @@ actor NoteFileStore: Loggable {
     ///
     ///   • Path separators. `/`, and `:` (which the Finder presents as `/`), both become
     ///     "-". Replacing rather than removing also makes path traversal inexpressible:
-    ///     "../../x" becomes "..-..-x".
+    ///     "../../x" becomes "-..-x" (the leading dots go too; see below).
     ///   • Control characters, NUL included — a NUL truncates a C string at a different
     ///     point than Swift, so app and kernel would disagree about which file is meant.
     ///     Newlines and tabs fold to spaces, standing in for word breaks the person typed.
@@ -1228,8 +1364,10 @@ actor NoteFileStore: Loggable {
 
     /// Cuts `name` down to the byte budget a filename has, on a character boundary.
     private static func truncatedToFilenameBudget(_ name: String) -> String {
-        // The extension, its dot, and the widest uniquing suffix `candidateURL` can add.
-        let reserved = Preferences.noteFileExtension.utf8.count + 1
+        // The longest extension, its dot, and the widest uniquing suffix `candidateURL` can
+        // add — the longest so a title fits in either format, and survives a conversion.
+        let longestExtension = Preferences.supportedNoteFileExtensions.map(\.utf8.count).max() ?? 0
+        let reserved = longestExtension + 1
             + " \(Preferences.uniqueNameAttemptLimit)".utf8.count
         let budget = Preferences.maximumFilenameByteLength - reserved
         guard budget > 0, name.utf8.count > budget else { return name }
@@ -1251,11 +1389,15 @@ actor NoteFileStore: Loggable {
     ///
     /// `appendingPathComponent` rather than string interpolation, so a title is treated as
     /// one component whatever it contains.
-    private static func candidateURL(forTitle title: String, suffix: Int, in folder: URL) -> URL {
+    ///
+    /// `fileExtension` defaults to the format the app creates; a rename passes the note's
+    /// own so the note keeps its format.
+    private static func candidateURL(forTitle title: String, suffix: Int, in folder: URL,
+                                     fileExtension: String = Preferences.noteFileExtension) -> URL {
         let name = suffix <= 1 ? title : "\(title) \(suffix)"
         return folder
             .appendingPathComponent(name, isDirectory: false)
-            .appendingPathExtension(Preferences.noteFileExtension)
+            .appendingPathExtension(fileExtension)
     }
 
     /// A name in the same folder that nothing else can be using, for the two-step move a

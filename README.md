@@ -2,14 +2,17 @@
 
 A macOS 15 note-taking application in the style of nvALT and Notational Velocity.
 
-- Create and edit notes stored exclusively as plain text files.
+- Create and edit notes stored as plain text or basic Markdown files.
 - A single search field both finds and creates notes. Type to filter the list, press Return to create a new note with that title if none matches.
 - Quickly search the contents of all notes in your selected folder.
 - Find/replace strings within notes.
 - The selected folder is monitored for external changes and reflects them in nvNotes in near-real time, so you can optionally store it in a network-synced location, like iCloud Drive.
 - Easily open notes in external editors you might have installed.
+- Edit Markdown notes as plain text, then view the static, formatted version in-place (for files 5 MB and smaller).
 
-I've always loved nvALT for its wonderful simplicity (even though I only ever used a tiny fraction of its features) and for its storing of notes as plain text files without any kind of database. But it's been aging and was in need of a renovation for modern macOS versions. So nvNotes is everything I loved about nvALT and none of the stuff I never used – nice and simple.
+I've always loved nvALT for its wonderful simplicity (even though I only ever used a tiny fraction of its features) and for its storing of notes as plain text files without any kind of database. But I wanted something a bit more bespoke. So nvNotes is everything I loved about nvALT and none of the stuff I never used – nice and simple.
+
+![nvNotes' main window with a sample note selected.](README_hero_image.png)
 
 ## Installation
 
