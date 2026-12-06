@@ -122,6 +122,9 @@ enum NotePrinter {
                                      selection: currentSelection(),
                                      onScreenRendering: isShowingRendered ? onScreenRendering(of: note.body) : nil)
         let content: NotePrintContent = isShowingRendered ? .rendered : .plainText
+        // A rendering that is slow to make is made before the panel opens, off the main
+        // thread; see `NotePrintSource.prepareRendering()`. Canceled, nothing is printed.
+        if content == .rendered, !source.prepareRendering() { return }
         let view = NotePrintView(source: source, content: content,
                                  includesTitle: Preferences.printIncludesTitle)
 
@@ -190,7 +193,7 @@ enum NotePrinter {
     /// from. Normally the main window; when the app has none — it is not active, as when a
     /// menu is pressed through accessibility — the visible window holding the note editor,
     /// so the panel is still a sheet on it rather than a free-standing window.
-    private static var noteWindow: NSWindow? {
+    static var noteWindow: NSWindow? {
         if let main = NSApp.mainWindow { return main }
         return NSApp.windows.first { window in
             window.isVisible && window.contentView.map { containsNoteEditor($0) } == true
@@ -259,14 +262,47 @@ final class NotePrintSource {
         self.onScreenRendering = onScreenRendering
     }
 
+    /// A rendering made for this print, by `prepareRendering()` or `rendered`.
+    private var madeRendering: NSAttributedString?
+
     /// The rendering: the static view's own when it was on screen, otherwise made the
     /// first time it is asked for, so a plain-text print never pays for one.
-    private(set) lazy var rendered: NSAttributedString = onScreenRendering ?? NoteMarkdownRenderer.renderNote(
-        body,
-        options: NoteMarkdownRenderer.Options(fontSize: Preferences.bodyFontSize,
-                                              fillCornerRadius: Preferences.markdownFillCornerRadius,
-                                              maxImageWidth: Preferences.markdownMaxImageWidth,
-                                              notesFolder: notesFolder))
+    ///
+    /// Made here, on the main thread, only when that is quick: anything slower has been
+    /// made already by `prepareRendering()`, which every path to a rendered print calls
+    /// first. Made here regardless as the last resort, so a print is never missing it.
+    var rendered: NSAttributedString {
+        if let existing = onScreenRendering ?? madeRendering { return existing }
+        let made = NoteMarkdownRenderer.renderNote(body, options: renderOptions)
+        madeRendering = made
+        return made
+    }
+
+    private var renderOptions: NoteMarkdownRenderer.Options {
+        NoteMarkdownRenderer.Options(fontSize: Preferences.bodyFontSize,
+                                     fillCornerRadius: Preferences.markdownFillCornerRadius,
+                                     maxImageWidth: Preferences.markdownMaxImageWidth,
+                                     notesFolder: notesFolder)
+    }
+
+    /// Whether rendering is quick enough to do on the main thread when asked: the static
+    /// view's own rule (see `NoteMarkdownPane.show`) — a small note with no images, whose
+    /// files would each be a read. Worked out once.
+    private lazy var rendersQuickly: Bool = body.utf8.count <= Preferences.markdownSynchronousParseByteLimit
+        && !body.contains("![") && body.range(of: "<img", options: .caseInsensitive) == nil
+
+    /// Makes sure `rendered` is ready to hand over without delay, making it now if it is
+    /// not: at once when that is quick, otherwise in the background while the main thread
+    /// waits — behind a progress panel, if it takes long enough to need one. False only
+    /// when the person cancels from that panel.
+    func prepareRendering() -> Bool {
+        guard canRender, onScreenRendering == nil, madeRendering == nil else { return true }
+        guard !rendersQuickly else { _ = rendered; return true }
+        guard let made = NotePrintRenderingWait.render(body, options: renderOptions,
+                                                       over: NotePrinter.noteWindow) else { return false }
+        madeRendering = made
+        return true
+    }
 
     static var plainAttributes: [NSAttributedString.Key: Any] {
         [.font: NSFont.systemFont(ofSize: Preferences.bodyFontSize),
@@ -349,6 +385,9 @@ final class NotePrintView: NSTextView {
 
     override var printJobTitle: String { source.title }
 
+    /// See `NotePrintSource.prepareRendering()`.
+    func prepareRendering() -> Bool { source.prepareRendering() }
+
     /// Brings the text up to date with the panel's choices.
     private func updateContentIfNeeded(selectionOnly: Bool) {
         let wantsSelection = selectionOnly && source.selection != nil
@@ -403,7 +442,19 @@ final class NotePrintAccessory: NSViewController, NSPrintPanelAccessorizing {
 
     // KVO-observable, so the panel can watch them and redraw its preview.
     @objc dynamic var contentChoice: Int {
-        didSet { printView.content = NotePrintContent(rawValue: contentChoice) ?? .plainText }
+        didSet {
+            let wanted = NotePrintContent(rawValue: contentChoice) ?? .plainText
+            // A slow rendering is made now, off the main thread, rather than in the
+            // preview's pagination, where it would freeze the panel. Canceled, the choice
+            // goes back to Plain Text — a turn later, so the pop-up hears of it.
+            if wanted == .rendered, !printView.prepareRendering() {
+                DispatchQueue.main.async { [weak self] in
+                    self?.contentChoice = NotePrintContent.plainText.rawValue
+                }
+                return
+            }
+            printView.content = wanted
+        }
     }
     @objc dynamic var includesTitle: Bool {
         didSet {
@@ -488,5 +539,114 @@ final class NotePrintAccessory: NSViewController, NSPrintPanelAccessorizing {
             items.append([.itemName: "Header and Footer", .itemDescription: printsHeaderAndFooter ? "On" : "Off"])
             return items
         }
+    }
+}
+
+// MARK: - NotePrintRenderingWait
+
+/// Renders a Markdown note for print off the main thread, and waits for it.
+///
+/// The two tiers of the static view (`NoteMarkdownPane.show`): a rendering that finishes
+/// within `quickWait` is simply returned, with no UI at all; one that takes longer brings
+/// up a small modal panel — a spinner and Cancel — until it lands. The panel's run loop
+/// keeps the app drawing and answering meanwhile, as an alert does.
+@MainActor
+enum NotePrintRenderingWait {
+
+    /// How long a rendering may take before the panel appears. The static view's spinner
+    /// delay, so the two tiers divide at the same point.
+    static let quickWait: TimeInterval = NoteEditorContainer.markdownLoadingDelay
+
+    private static let queue = DispatchQueue(label: "nvNotes.print-rendering", qos: .userInitiated)
+
+    /// The rendering of `body`, or nil if the person canceled.
+    static func render(_ body: String, options: NoteMarkdownRenderer.Options,
+                       over window: NSWindow?) -> NSAttributedString? {
+        let cancellation = NoteMarkdownRenderer.Cancellation()
+        let result = Result()
+        let finished = DispatchSemaphore(value: 0)
+        queue.async {
+            result.value = NoteMarkdownRenderer.renderNote(body, options: options, cancellation: cancellation)
+            finished.signal()
+        }
+        // Tier one: quick enough that a brief wait here is all it takes.
+        if finished.wait(timeout: .now() + quickWait) == .success { return result.value }
+
+        // Tier two. The rendering's end is told to the modal loop from the main queue,
+        // which that loop serves; it cannot arrive before the loop starts, since this
+        // code holds the main thread until then. `waiting` keeps a late one — after a
+        // cancel — from stopping some other modal session.
+        let state = WaitState()
+        DispatchQueue.global(qos: .userInitiated).async {
+            finished.wait()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if state.waiting { NSApp.stopModal(withCode: .OK) }
+                }
+            }
+        }
+        let panel = makePanel(over: window)
+        state.waiting = true
+        let response = NSApp.runModal(for: panel)
+        state.waiting = false
+        panel.orderOut(nil)
+        guard response == .OK else {
+            cancellation.cancel()
+            return nil
+        }
+        return result.value
+    }
+
+    /// The rendering, written on the render queue and read only after `finished` says it
+    /// is done.
+    private final class Result: @unchecked Sendable {
+        var value: NSAttributedString?
+    }
+
+    @MainActor private final class WaitState {
+        var waiting = false
+    }
+
+    @MainActor private final class CancelTarget: NSObject {
+        @objc func cancel(_ sender: Any?) { NSApp.stopModal(withCode: .abort) }
+    }
+    private static let cancelTarget = CancelTarget()
+
+    private static func makePanel(over window: NSWindow?) -> NSPanel {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 104),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "Preparing to Print"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.startAnimation(nil)
+
+        let label = NSTextField(labelWithString: "Formatting the Markdown note for printing…")
+        let cancel = NSButton(title: "Cancel", target: cancelTarget, action: #selector(CancelTarget.cancel(_:)))
+        cancel.keyEquivalent = "\u{1B}"
+
+        let row = NSStackView(views: [spinner, label])
+        row.spacing = 8
+        let stack = NSStackView(views: [row, cancel])
+        stack.orientation = .vertical
+        stack.alignment = .trailing
+        stack.spacing = 16
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        panel.contentView = stack
+        panel.setContentSize(stack.fittingSize)
+
+        // Centered over the note's window, in its upper part, where a sheet would be.
+        if let window {
+            let frame = panel.frame
+            panel.setFrameOrigin(NSPoint(x: window.frame.midX - frame.width / 2,
+                                         y: window.frame.maxY - frame.height - window.frame.height / 4))
+        } else {
+            panel.center()
+        }
+        return panel
     }
 }

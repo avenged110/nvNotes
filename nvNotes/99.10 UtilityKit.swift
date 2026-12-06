@@ -2,11 +2,12 @@
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
 /// Drop-in SwiftUI/AppKit utilities: an NSScrollView-backed scroll view, an async NSOpenPanel
-/// presenter, the field-edge chrome for boxed surfaces, a path bar, and glyph badges.
+/// presenter, the field-edge chrome for boxed surfaces, a path bar, glyph badges, and a fast
+/// About panel.
 ///
 /// STANDARDIZED SWIFTUI/APPKIT UTILITIES — one file, drop into any project.
 ///
-/// Five pieces, with every per-app constant a defaulted parameter:
+/// Six pieces, with every per-app constant a defaulted parameter:
 ///
 ///   1. AppKitScrollView — an NSScrollView-backed replacement for SwiftUI's ScrollView.
 ///   2. SharedOpenPanel  — `OpenPanelPresenter`, an async NSOpenPanel-as-a-sheet helper.
@@ -15,6 +16,8 @@
 ///   4. PathBar          — `PathBarView`, `PathBarChrome` and the `.toolTip(_:)` modifier it uses.
 ///   5. GlyphBadge       — `GlyphBadge`, `SymbolBadge` (animated) and `GlyphBadgeView` (AppKit):
 ///                         a filled, shadowed circle with a shadowed glyph centered on it.
+///   6. AboutPanel       — `AboutPanel.show()`: the standard About panel, with the bundled
+///                         `Credits.html` read natively instead of through WebKit.
 ///
 /// Only the path bar depends on another piece (the field edge), and nothing here depends on
 /// the other shared files.
@@ -51,6 +54,10 @@
 /// defaults (Desktop, 600 × 400, fixed, immovable):
 ///
 ///   OpenPanelPresenter.defaults.directory = .applications  // to browse for app bundles
+///
+/// About panel — from the About menu item's action:
+///
+///   AppInfoCommands(appName: "MyApp") { AboutPanel.show() }  // MenuBarKit's About item
 ///
 /// Field edge:
 ///
@@ -2814,7 +2821,10 @@ class GlyphSymbolView: NSView {
 
 /// `GlyphBadgeView`'s fill: a path filled by Core Graphics. A `CAShapeLayer` is filled by the
 /// compositor with coarser antialiasing, which left the circle's edge visibly rough.
-final class GlyphBadgeFillLayer: CALayer {
+///
+/// `nonisolated`, as `CALayer` itself is, so its overrides match in a project whose default
+/// isolation is the main actor — where they would otherwise fail to compile.
+nonisolated final class GlyphBadgeFillLayer: CALayer {
     var path: CGPath? { didSet { setNeedsDisplay() } }
     var fillColor: CGColor? { didSet { setNeedsDisplay() } }
 
@@ -2838,4 +2848,231 @@ final class GlyphBadgeFillLayer: CALayer {
 /// offset points down.
 final class GlyphBadgeFlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+// MARK: - ━━━━━━━━━━ 6. AboutPanel ━━━━━━━━━━
+
+/// The standard About panel, with its credits built from the bundled `Credits.html` without
+/// WebKit.
+///
+/// Left to find `Credits.html` itself, AppKit reads it with its HTML import, which runs
+/// WebKit synchronously on the main thread: when WebKit starts cold, the app hangs for
+/// seconds before the panel appears. Built here instead, the panel opens at once.
+///
+/// The credits file is simple by design — paragraphs, line breaks, links, bold, and
+/// character references, in the system font at the size its CSS sets — and is set in that style: the
+/// `font-size` and `line-height` of its `body` rule (10 pt and 1.1 when absent), a gap of
+/// one font size between paragraphs, whitespace collapsed as HTML collapses it, links
+/// clickable, and the text color following light and dark. A blank line is kept above the
+/// first paragraph and below the last, as AppKit's own reading gave the panel. Anything the
+/// file holds beyond that (other tags, `<style>`, comments) is passed over, never shown.
+///
+/// With no `Credits.html` in the bundle, the panel is shown as AppKit would show it.
+@MainActor
+enum AboutPanel {
+
+    /// Opens the panel, as `orderFrontStandardAboutPanel(_:)` would.
+    static func show() {
+        NSApp.orderFrontStandardAboutPanel(options: credits.map { [.credits: $0] } ?? [:])
+    }
+
+    /// Built once, on first use: the file does not change while the app runs.
+    private static let credits: NSAttributedString? = {
+        guard let url = Bundle.main.url(forResource: "Credits", withExtension: "html"),
+              let html = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return credits(fromHTML: html)
+    }()
+
+    /// The credits for `html`. Exposed for checking a credits file outside the panel.
+    static func credits(fromHTML html: String) -> NSAttributedString {
+        let fontSize = cssNumber("font-size", in: html) ?? 10
+        let style = NSMutableParagraphStyle()
+        style.lineHeightMultiple = cssNumber("line-height", in: html) ?? 1.1
+        style.paragraphSpacing = fontSize
+        let base: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style
+        ]
+
+        var paragraphs: [NSMutableAttributedString] = []
+        var current = NSMutableAttributedString()
+        var link: URL?
+        var boldDepth = 0
+        var atLineStart = true
+
+        func trimTrailingSpaces() {
+            while current.string.hasSuffix(" ") {
+                current.deleteCharacters(in: NSRange(location: current.length - 1, length: 1))
+            }
+        }
+        func endParagraph() {
+            trimTrailingSpaces()
+            // An empty paragraph takes no room, as in a browser.
+            if current.length > 0 { paragraphs.append(current) }
+            current = NSMutableAttributedString()
+            atLineStart = true
+        }
+
+        for token in tokens(inBodyOf: html) {
+            switch token {
+            case .open("p"), .close("p"):
+                endParagraph()
+            case .open("br"):
+                trimTrailingSpaces()
+                current.append(NSAttributedString(string: "\u{2028}", attributes: base))
+                atLineStart = true
+            case .link(let href):
+                link = href.flatMap { URL(string: $0) }
+            case .close("a"):
+                link = nil
+            case .open("b"), .open("strong"):
+                boldDepth += 1
+            case .close("b"), .close("strong"):
+                boldDepth = max(boldDepth - 1, 0)
+            case .text(let text):
+                var collapsed = String()
+                for character in text {
+                    if character.isWhitespace && character != "\u{00A0}" {
+                        if !atLineStart, collapsed.last != " ",
+                           !(collapsed.isEmpty && current.string.hasSuffix(" ")) {
+                            collapsed.append(" ")
+                        }
+                    } else {
+                        collapsed.append(character)
+                        atLineStart = false
+                    }
+                }
+                guard !collapsed.isEmpty else { continue }
+                var attributes = base
+                if let link { attributes[.link] = link }
+                if boldDepth > 0 { attributes[.font] = NSFont.boldSystemFont(ofSize: fontSize) }
+                current.append(NSAttributedString(string: collapsed, attributes: attributes))
+            default:
+                break
+            }
+        }
+        endParagraph()
+
+        // The leading newline is the blank line above. Each paragraph ends in one, and the
+        // empty line a text view shows after a final newline is the blank line beneath.
+        let result = NSMutableAttributedString(string: "\n", attributes: base)
+        for paragraph in paragraphs {
+            result.append(paragraph)
+            result.append(NSAttributedString(string: "\n", attributes: base))
+        }
+        return result
+    }
+
+    // MARK: Reading the HTML
+
+    private enum Token: Equatable {
+        case open(String)
+        case close(String)
+        /// `<a>`, with its `href`.
+        case link(String?)
+        case text(String)
+    }
+
+    /// The tags and text between `<body>` and `</body>` (or the whole file, without them).
+    /// Comments, doctypes, and the contents of `<style>` and `<script>` are dropped.
+    private static func tokens(inBodyOf html: String) -> [Token] {
+        var tokens: [Token] = []
+        var rest = Substring(html)
+        if let body = rest.range(of: "<body", options: .caseInsensitive),
+           let open = rest[body.upperBound...].firstIndex(of: ">") {
+            rest = rest[rest.index(after: open)...]
+            if let end = rest.range(of: "</body", options: .caseInsensitive) { rest = rest[..<end.lowerBound] }
+        }
+        while !rest.isEmpty {
+            guard let lessThan = rest.firstIndex(of: "<") else {
+                tokens.append(.text(decodingReferences(String(rest))))
+                break
+            }
+            if lessThan > rest.startIndex {
+                tokens.append(.text(decodingReferences(String(rest[..<lessThan]))))
+            }
+            rest = rest[lessThan...]
+            if rest.hasPrefix("<!--") {
+                rest = rest.range(of: "-->").map { rest[$0.upperBound...] } ?? ""
+                continue
+            }
+            guard let greaterThan = rest.firstIndex(of: ">") else {
+                tokens.append(.text(decodingReferences(String(rest))))
+                break
+            }
+            let inside = rest[rest.index(after: rest.startIndex)..<greaterThan]
+            rest = rest[rest.index(after: greaterThan)...]
+            let isClose = inside.hasPrefix("/")
+            let name = (isClose ? inside.dropFirst() : inside)
+                .prefix { $0.isLetter || $0.isNumber }.lowercased()
+            guard !name.isEmpty else { continue }   // "<!DOCTYPE", "<?…?>"
+            if !isClose, name == "style" || name == "script" {
+                rest = rest.range(of: "</\(name)", options: .caseInsensitive).map { rest[$0.lowerBound...] } ?? ""
+                continue
+            }
+            if isClose {
+                tokens.append(.close(name))
+            } else if name == "a" {
+                tokens.append(.link(attribute("href", in: inside).map(decodingReferences)))
+            } else {
+                tokens.append(.open(name))
+            }
+        }
+        return tokens
+    }
+
+    /// The value of `name` in a tag's inside, quoted or not.
+    private static func attribute(_ name: String, in tag: Substring) -> String? {
+        guard let match = tag.range(of: #"\b"# + name + #"\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#,
+                                    options: [.regularExpression, .caseInsensitive]) else { return nil }
+        var value = tag[match].drop { $0 != "=" }.dropFirst().trimmingCharacters(in: .whitespaces)
+        if let first = value.first, first == "\"" || first == "'" { value = String(value.dropFirst().dropLast()) }
+        return value
+    }
+
+    /// The number in the CSS declaration `property: <number>` (a "px" or "pt" unit is
+    /// read as points), if the file's style has one.
+    private static func cssNumber(_ property: String, in html: String) -> CGFloat? {
+        guard let match = html.range(of: #"(?<![-\w])"# + property + #"\s*:\s*[0-9.]+"#,
+                                     options: .regularExpression) else { return nil }
+        return Double(html[match].drop { $0 != ":" }.dropFirst()
+            .trimmingCharacters(in: .whitespaces)).map { CGFloat($0) }
+    }
+
+    private static let namedReferences: [String: String] = [
+        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": "\u{00A0}",
+        "copy": "©", "reg": "®", "trade": "™", "hellip": "…", "mdash": "—", "ndash": "–",
+        "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "bull": "•", "middot": "·"
+    ]
+
+    /// `text` with `&name;`, `&#123;`, and `&#x1F600;` replaced; anything else left as is.
+    private static func decodingReferences(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var out = String()
+        var rest = Substring(text)
+        while let ampersand = rest.firstIndex(of: "&") {
+            out += rest[..<ampersand]
+            let after = rest[rest.index(after: ampersand)...]
+            guard let semicolon = after.prefix(12).firstIndex(of: ";") else {
+                out.append("&"); rest = after; continue
+            }
+            let body = after[..<semicolon]
+            let replacement: String?
+            if body.hasPrefix("#x") || body.hasPrefix("#X") {
+                replacement = UInt32(body.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map(String.init)
+            } else if body.hasPrefix("#") {
+                replacement = UInt32(body.dropFirst()).flatMap(Unicode.Scalar.init).map(String.init)
+            } else {
+                replacement = namedReferences[String(body)]
+            }
+            if let replacement {
+                out += replacement
+                rest = after[after.index(after: semicolon)...]
+            } else {
+                out.append("&"); rest = after
+            }
+        }
+        return out + rest
+    }
 }

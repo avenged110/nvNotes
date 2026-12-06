@@ -118,7 +118,11 @@ private struct NoteCommands: Commands {
         // "About nvNotes" (⌘?) opens the system About panel. AppKit fills it from
         // Info.plist (icon, name, version/build, copyright) and from the bundled
         // `Credits.html` for the license text, so nothing here is restated in source.
-        AppInfoCommands(appName: "nvNotes")
+        //
+        // UtilityKit's `AboutPanel` hands the panel those credits already built: left to
+        // read `Credits.html` itself, AppKit starts WebKit on the main thread, and the app
+        // hangs for seconds whenever WebKit starts cold.
+        AppInfoCommands(appName: "nvNotes") { AboutPanel.show() }
 
         // Dropping the SwiftUI `Settings` scene also dropped the "Settings…" item it used
         // to inject into the application menu. This restores it at the same anchor, opening
@@ -576,3 +580,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         return .terminateLater
     }
 }
+
