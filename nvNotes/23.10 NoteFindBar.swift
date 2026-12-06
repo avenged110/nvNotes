@@ -210,9 +210,16 @@ enum NoteFindEngine {
             return Self.wordCharacters.contains(scalar)
         }
 
-        guard !isWordCharacter(at: range.location - 1) else { return false }
+        // A boundary is only asked for where the match itself has a word character at its
+        // edge: ".com" is a whole word in "example.com", and "-v" one in "ls-v", as every
+        // other editor has it. Testing the neighbor alone rejected any query that began or
+        // ended with punctuation wherever it sat next to a letter.
+        if isWordCharacter(at: range.location), isWordCharacter(at: range.location - 1) {
+            return false
+        }
         guard mode == .wholeWords else { return true }
-        return !isWordCharacter(at: range.location + range.length)
+        let end = range.location + range.length
+        return !(isWordCharacter(at: end - 1) && isWordCharacter(at: end))
     }
 
     /// "Word character" for the boundary tests above. Built ONCE — composing this set is
@@ -514,11 +521,13 @@ enum FindRecentQueries {
     ///   — called on every step through the matches.
     @discardableResult
     static func record(_ query: String) -> Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, queries.first != trimmed else { return false }
+        // Kept as typed: a space at either end is part of what was searched for (" id"
+        // finds a word, "id" also finds "valid"), and a trimmed entry ran another search.
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              queries.first != query else { return false }
 
-        queries.removeAll { $0.compare(trimmed, options: .caseInsensitive) == .orderedSame }
-        queries.insert(trimmed, at: 0)
+        queries.removeAll { $0.compare(query, options: .caseInsensitive) == .orderedSame }
+        queries.insert(query, at: 0)
         if queries.count > maximum {
             queries.removeLast(queries.count - maximum)
         }
@@ -854,8 +863,8 @@ final class NoteFindBar: NSView {
     /// exactly this, rather than a disabled item dressed up to look like one. It is
     /// unselectable without being "disabled", and is skipped by keyboard navigation and
     /// VoiceOver's item list. A disabled item only LOOKED similar, and told assistive
-    /// technology the wrong thing: that a real command was unavailable. See `header(titled:)`
-    /// for the type they are set in.
+    /// technology the wrong thing: that a real command was unavailable. They are titled as
+    /// system menus title theirs, without a trailing colon.
     private func buildOptionsMenu() {
         // Kept off so the mode and recents items hold the enabled state set on them; the
         // section headers no longer depend on it.
@@ -866,7 +875,7 @@ final class NoteFindBar: NSView {
         ignoreCaseMenuItem = ignoreCase
 
         optionsMenu.addItem(.separator())
-        optionsMenu.addItem(header(titled: "Match:"))
+        optionsMenu.addItem(header(titled: "Match"))
 
         for mode in NoteFindMatchMode.allCases {
             let modeItem = item(titled: mode.title, action: #selector(matchModeChosen(_:)))
@@ -910,7 +919,7 @@ final class NoteFindBar: NSView {
         // Nothing run yet: no separator, no header, no empty placeholder.
         if !recentQueries.isEmpty {
             optionsMenu.addItem(.separator())
-            optionsMenu.addItem(header(titled: "Recent Searches:"))
+            optionsMenu.addItem(header(titled: "Recent Searches"))
 
             for query in recentQueries {
                 let queryItem = item(titled: query, action: #selector(recentQueryChosen(_:)))
@@ -963,17 +972,10 @@ final class NoteFindBar: NSView {
         return item
     }
 
-    /// One section header, in the same font as the items around it and the secondary
-    /// label color. AppKit's own header type is smaller and heavier than the items, which
-    /// in a menu this short read as a second, unrelated typeface; only the color marks it
-    /// as a label rather than a command.
+    /// One section header, in AppKit's own header style: the smaller, bold, secondary-color
+    /// type every system menu uses for its section titles, untitled by any font of ours.
     private func header(titled title: String) -> NSMenuItem {
-        let item = NSMenuItem.sectionHeader(title: title)
-        item.attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: Self.emphasisFont,
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        return item
+        NSMenuItem.sectionHeader(title: title)
     }
 
     /// Mirrors the current options onto the template's checkmarks. Called after every
@@ -1183,6 +1185,17 @@ final class NoteEditorContainer: NSView {
         findBar.onReplaceVisibilityChanged = { [weak self] in self?.updateBarHeight() }
         findController.container = self
         textView.findController = findController
+
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollToTop),
+                                               name: .nvNotesScrollToTop, object: nil)
+    }
+
+    /// View ▸ Scroll to Top: whichever of the note's views is showing glides to its top.
+    /// The insertion point stays where it was, as Home leaves it in TextEdit.
+    @objc private func scrollToTop() {
+        guard unsafe window?.isKeyWindow == true else { return }
+        let showing = viewMode == .markdown ? (markdownPane?.scrollView ?? scrollView) : scrollView
+        showing.glideToTop()
     }
 
     /// Pins the find bar OUT of the light-appearance override, or hands it back.
@@ -1460,9 +1473,11 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
         //
         // Before `makeFirstResponder`, so the text view takes focus with the selection
         // already in place and draws it focused the first time.
+        //
+        // The viewport is NOT moved. Closing the bar is a dismissal, not a seek: the person
+        // may have scrolled away from the match since, and the view stays where they left it.
         if let range = currentMatchRange {
             textView.setSelectedRange(range)
-            textView.scrollRangeToVisible(range)
         }
 
         // Takes the highlights off as part of closing — see `setFindBarVisible`.
@@ -1654,7 +1669,11 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
             }
             container?.setFindBarVisible(true)
             findBar.layoutSubtreeIfNeeded()
-            recompute(.track)
+            recompute(.leaveAlone)
+            // Stepped from the insertion point, not from the match nearest it: that match
+            // IS the next one when the caret sits before it, and stepping on from it
+            // skipped it — ⌘G from the top of a note landed on the second match.
+            currentIndex = nil
         }
         step(forward: forward)
     }
@@ -1671,6 +1690,11 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
         if container?.isFindBarVisible == true { recompute(.track) }
     }
 
+    /// Whether the current match was picked by the search (typing, an option change, a
+    /// replace) and not yet stepped to. Return in the query field then lands on it instead
+    /// of skipping it — otherwise typing "vanilla" and pressing Return showed 2 of 2.
+    private var currentMatchIsUnvisited = false
+
     private var currentMatchRange: NSRange? {
         guard let currentIndex, currentIndex < matches.count else { return nil }
         return matches[currentIndex]
@@ -1685,6 +1709,13 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
     /// top — a flat gray that buries the highlight it is meant to emphasize, in light and
     /// dark alike. The selection is placed on the match once, by `hide()`.
     private func applyCurrentMatch(_ reveal: Reveal) {
+        // A match chosen by typing, an option change, or a replace is shown but not yet
+        // gone to; a step goes to it. A note edit (`.leaveAlone`) changes neither.
+        switch reveal {
+        case .track: currentMatchIsUnvisited = true
+        case .step: currentMatchIsUnvisited = false
+        case .leaveAlone: break
+        }
         highlighter.apply(matches: matches, current: currentIndex)
         findBar.showStatus(matchCount: matches.count,
                            currentIndex: currentIndex,
@@ -1889,6 +1920,14 @@ final class NoteFindController: NSObject, NSSearchFieldDelegate, Loggable {
              #selector(NSResponder.insertLineBreak(_:)):
             guard isQueryField else { return false }
             let backwards = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            // The first Return after the query changes goes TO the match already shown
+            // rather than past it: typing only lit it, so Return is the "go there". See
+            // `currentMatchIsUnvisited`.
+            if !backwards, currentMatchIsUnvisited, currentMatchRange != nil {
+                findBar.recordRecentQuery(findBar.query)
+                applyCurrentMatch(.step)
+                return true
+            }
             step(forward: !backwards)
             return true
 

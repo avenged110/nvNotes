@@ -127,13 +127,46 @@ struct Preferences: Loggable {
     /// Point size for the note body.
     static let bodyFontSize: CGFloat = 13
 
+    /// The smallest and largest size View ▸ Make Text Smaller and Bigger reach.
+    static let noteTextSizeRange: ClosedRange<CGFloat> = 9...36
+
+    /// The size the note body is shown at — View ▸ Make Text Bigger / Normal Size / Smaller —
+    /// one setting for every note. `bodyFontSize` is its default, and stays the
+    /// size printing uses: a note enlarged for reading does not print enlarged.
+    ///
+    /// The editor and the static Markdown view read it through `@AppStorage` on
+    /// `noteTextSizeKey`, so a change reaches the open note at once. A stored value out of
+    /// range (a hand-edited default) is clamped rather than obeyed.
+    static var noteTextSize: CGFloat {
+        clampedNoteTextSize(defaults.double(forKey: Keys.noteTextSize))
+    }
+
+    static func clampedNoteTextSize(_ size: Double) -> CGFloat {
+        guard size.isFinite, size > 0 else { return bodyFontSize }
+        return min(max(CGFloat(size.rounded()), noteTextSizeRange.lowerBound), noteTextSizeRange.upperBound)
+    }
+
+    /// Steps the note text size by `points`, within `noteTextSizeRange`.
+    static func adjustNoteTextSize(by points: CGFloat) {
+        ensureDefaultsRegistered()
+        setIfChanged(Double(clampedNoteTextSize(Double(noteTextSize + points))), forKey: Keys.noteTextSize)
+    }
+
+    /// View ▸ Make Text Normal Size.
+    static func resetNoteTextSize() {
+        ensureDefaultsRegistered()
+        setIfChanged(Double(bodyFontSize), forKey: Keys.noteTextSize)
+    }
+
     /// Spacing between tab stops in the note body, in points.
     ///
     /// 28pt is the platform's tab stop, the spacing `NSParagraphStyle.defaultParagraphStyle`
     /// has carried since NeXT and what TextEdit rules a plain-text document with.
     ///
-    /// It is a fixed measure, NOT a multiple of the body font's space width, and that is
-    /// deliberate — see `bodyParagraphStyle`.
+    /// This is the spacing at `bodyFontSize`. It is NOT a multiple of the body font's space
+    /// width — see `bodyParagraphStyle` — but it does scale with View ▸ Make Text Bigger and
+    /// Smaller, in proportion to the point size, so a tab-aligned column stays aligned at
+    /// every size. See `bodyParagraphStyle(forFontSize:)`.
     static let bodyTabInterval: CGFloat = 28
 
     /// The paragraph style applied to the note body, and the only place tab stops are
@@ -160,8 +193,7 @@ struct Preferences: Loggable {
     /// 28pt "ab" still fits inside the first stop and both rows land together, which is the
     /// entire point of a tab. Aligning independent rows beats matching nvALT's numbers.
     ///
-    /// Nothing is lost by dropping the font-relative measure: `bodyFontSize` is a
-    /// build-time constant, so there was never a body font for the grid to track.
+    /// The grid does follow the text SIZE, though: see `bodyParagraphStyle(forFontSize:)`.
     ///
     /// Computed once, and stored as an immutable `NSParagraphStyle` so TextKit never has to
     /// defensively copy it.
@@ -169,13 +201,25 @@ struct Preferences: Loggable {
     /// `@MainActor` rather than `nonisolated(unsafe)`: `NSParagraphStyle` is not `Sendable`,
     /// and the only reader is the text view's setup, which is already on the main actor.
     @MainActor
-    static let bodyParagraphStyle: NSParagraphStyle = {
+    static let bodyParagraphStyle: NSParagraphStyle = bodyParagraphStyle(forFontSize: bodyFontSize)
+
+    /// `bodyParagraphStyle` for the body set at `size` points: the same grid, scaled by
+    /// `size / bodyFontSize`.
+    ///
+    /// A fixed 28pt grid under a resized font misaligns tab-separated columns. The text
+    /// before each tab grows or shrinks with the font while the stops stay put, so a row's
+    /// leading text crosses a stop at one size that it fell short of at another, and that
+    /// row's tab jumps to the next stop while its neighbors' do not. Scaling the stops by
+    /// the same ratio as the glyphs keeps every row's text-to-stop proportion, so a column
+    /// lined up at one size is lined up at all of them.
+    @MainActor
+    static func bodyParagraphStyle(forFontSize size: CGFloat) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.setParagraphStyle(.default)
         style.tabStops = []
-        style.defaultTabInterval = bodyTabInterval
+        style.defaultTabInterval = bodyTabInterval * size / bodyFontSize
         return style.copy() as! NSParagraphStyle
-    }()
+    }
 
     // MARK: - Behavior Constants
     /// How long after the last keystroke an edited note is flushed to disk.
@@ -480,6 +524,10 @@ struct Preferences: Loggable {
         static let noteBadgeVisibility = "preferences.noteBadgeVisibility"
         static let showNoteBadges = "preferences.showNoteBadges"
         static let newNoteFormat = "preferences.newNoteFormat"
+        static let printIncludesTitle = "preferences.printIncludesTitle"
+        static let printHeaderAndFooter = "preferences.printHeaderAndFooter"
+        static let pageSetup = "preferences.pageSetup"
+        static let noteTextSize = "preferences.noteTextSize"
     }
 
     // Public key names, for @AppStorage call sites that bind directly to UserDefaults.
@@ -518,6 +566,9 @@ struct Preferences: Loggable {
     /// `newNoteFormat` at the moment a note is created.
     static let newNoteFormatKey = Keys.newNoteFormat
 
+    /// The note body's text size — see `noteTextSize`. Observed through `@AppStorage`.
+    static let noteTextSizeKey = Keys.noteTextSize
+
     // MARK: - Defaults Registration
     private static let _registeredDefaults: Void = {
         let defaultsToRegister: [String: Any] = [
@@ -542,7 +593,13 @@ struct Preferences: Loggable {
             Keys.showNoteBadges: false,
             Keys.noteBadgeVisibility: NoteBadgeVisibility.markdownOnly.rawValue,
             // Plain text, the format nvNotes has always created.
-            Keys.newNoteFormat: NoteFileFormat.plainText.rawValue
+            Keys.newNoteFormat: NoteFileFormat.plainText.rawValue,
+            // Printing: the note's title heads its first page, and AppKit's own header
+            // (title and date) and footer (page numbers) are on, as TextEdit has them.
+            Keys.printIncludesTitle: true,
+            Keys.printHeaderAndFooter: true,
+            // The body's long-standing size, until View ▸ Make Text Bigger/Smaller.
+            Keys.noteTextSize: Double(bodyFontSize)
         ]
         // Before registering, so what it reads is only what was actually saved.
         migrateBadgePreference()
@@ -625,6 +682,28 @@ struct Preferences: Loggable {
         get { bool(Keys.rememberScrollPositions) }
         set { setBool(newValue, Keys.rememberScrollPositions,
                       logMessage: "rememberScrollPositions set to \(newValue)") }
+    }
+
+    // MARK: - Printing
+    //
+    // The two choices of the print panel's nvNotes section, and File ▸ Page Setup's
+    // paper, orientation, and scale — all kept for the next print. See 23.30 NotePrinting.swift.
+
+    static var printIncludesTitle: Bool {
+        get { bool(Keys.printIncludesTitle) }
+        set { setBool(newValue, Keys.printIncludesTitle) }
+    }
+
+    static var printHeaderAndFooter: Bool {
+        get { bool(Keys.printHeaderAndFooter) }
+        set { setBool(newValue, Keys.printHeaderAndFooter) }
+    }
+
+    /// The page setup, as an archived `NSPrintInfo`. Nil until Page Setup or a print has
+    /// been run once.
+    static var pageSetupData: Data? {
+        get { defaults.data(forKey: Keys.pageSetup) }
+        set { defaults.set(newValue, forKey: Keys.pageSetup) }
     }
 
     // MARK: - Find Options
@@ -789,6 +868,11 @@ struct Preferences: Loggable {
 
     private static func setIfChanged(_ value: String, forKey key: String) {
         guard defaults.string(forKey: key) != value else { return }
+        defaults.set(value, forKey: key)
+    }
+
+    private static func setIfChanged(_ value: Double, forKey key: String) {
+        guard defaults.object(forKey: key) as? Double != value else { return }
         defaults.set(value, forKey: key)
     }
 }

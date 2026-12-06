@@ -129,6 +129,8 @@ final class NoteViewModeBar: NSView {
 final class NoteMarkdownTextView: NSTextView {
 
     weak var store: NoteStore?
+    /// The pane that owns this view. For File ▸ Print…, which reuses its rendering.
+    weak var pane: NoteMarkdownPane?
 
     /// Escape closes the note, as it does from the editor — see
     /// `NoteTextView.cancelOperation`. There is never a find bar to close first: the bar
@@ -260,6 +262,7 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
         unsafe textView.textContainer?.replaceLayoutManager(layoutManager)
 
         textView.store = store
+        textView.pane = self
         textView.delegate = self
         textView.isEditable = false
         textView.isSelectable = true            // so text can be copied out
@@ -473,8 +476,15 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             pendingReady = nil
         }
 
-        let isShowing = notesFolder == renderedFolder
-            && ((revision != nil && revision == renderedRevision) || Self.isSameText(source, renderedSource))
+        // Read at each showing: View ▸ Make Text Bigger / Smaller changes it at any time.
+        let fontSize = Preferences.noteTextSize
+        // Whether `source` is the text shown — by revision when it can be, which is free,
+        // and only otherwise character by character. Asked at most once below.
+        let previousRevision = renderedRevision
+        let previousSource = renderedSource
+        let isSameSource = { (revision != nil && revision == previousRevision)
+            || Self.isSameText(source, previousSource) }
+        let isShowing = notesFolder == renderedFolder && fontSize == renderedFontSize && isSameSource()
         // Recorded either way: the text this revision stands for is the text showing.
         renderedRevision = revision
         guard !isShowing else {
@@ -487,8 +497,15 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             }
             return
         }
+        // A size change alone renders the same characters again, so the line at the top
+        // can be put back at the top, as the editor does; the clip view alone would keep
+        // a point offset that lands somewhere else at the new size.
+        let sizeChangeOnly = renderedFontSize != nil && fontSize != renderedFontSize
+            && notesFolder == renderedFolder && isSameSource()
+        pendingTopCharacterIndex = sizeChangeOnly ? topVisibleCharacterIndex : nil
         renderedSource = source
         renderedFolder = notesFolder
+        renderedFontSize = fontSize
         generation += 1
         // Whatever is still rendering is for text no longer wanted.
         inFlight?.cancel()
@@ -501,7 +518,7 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             unsafe textView.textStorage?.setAttributedString(NSAttributedString(
                 string: "This note is too large to display as formatted Markdown. "
                     + "Select View as Text to read or edit it.",
-                attributes: [.font: NSFont.systemFont(ofSize: Preferences.bodyFontSize),
+                attributes: [.font: NSFont.systemFont(ofSize: fontSize),
                              .foregroundColor: NSColor.secondaryLabelColor]))
             renderedGeneration = generation
             onReady?()
@@ -509,7 +526,7 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
         }
 
         let options = NoteMarkdownRenderer.Options(
-            fontSize: Preferences.bodyFontSize,
+            fontSize: fontSize,
             fillCornerRadius: Preferences.markdownFillCornerRadius,
             maxImageWidth: Preferences.markdownMaxImageWidth,
             notesFolder: notesFolder)
@@ -521,6 +538,7 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             && !source.contains("![") && source.range(of: "<img", options: .caseInsensitive) == nil
         guard !rendersHere else {
             apply(NoteMarkdownRenderer.renderNote(source, options: options))
+            restorePendingTopCharacter()
             onReady?()
             return
         }
@@ -544,10 +562,45 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             guard let self, self.generation == requested, let rendering else { return }
             self.inFlight = nil
             self.apply(rendering)
+            self.restorePendingTopCharacter()
             let ready = self.pendingReady
             self.pendingReady = nil
             ready?()
         }
+    }
+
+    /// The character at the top of the view before a re-render for a new text size, to be
+    /// put back at the top once it lands. See `show`.
+    private var pendingTopCharacterIndex: Int?
+
+    /// The character at the top-left of the visible text, or nil at the very top.
+    private var topVisibleCharacterIndex: Int? {
+        guard let layoutManager = unsafe textView.layoutManager,
+              let container = unsafe textView.textContainer,
+              unsafe textView.textStorage?.length ?? 0 > 0 else { return nil }
+        let y = textView.visibleRect.minY - textView.textContainerOrigin.y
+        guard y > 0 else { return nil }
+        let glyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: y), in: container)
+        return layoutManager.characterIndexForGlyph(at: glyph)
+    }
+
+    private func restorePendingTopCharacter() {
+        guard let index = pendingTopCharacterIndex else { return }
+        pendingTopCharacterIndex = nil
+        scrollLineToTop(containing: index)
+    }
+
+    /// Scrolls so the line holding the character at `index` is the top line in view, or
+    /// as near the top as the end of the text allows.
+    private func scrollLineToTop(containing index: Int) {
+        guard let layoutManager = unsafe textView.layoutManager,
+              let length = unsafe textView.textStorage?.length, length > 0 else { return }
+        let glyph = layoutManager.glyphIndexForCharacter(at: min(index, length - 1))
+        let line = unsafe layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        // Clamped here rather than left to the clip view, so a line near the end never
+        // scrolls the text past its last screenful.
+        let lowest = max(0, textView.bounds.height - textView.visibleRect.height)
+        textView.scroll(NSPoint(x: 0, y: min(line.minY + textView.textContainerOrigin.y, lowest)))
     }
 
     /// The text system of the rendering showing, when it was built in the background. See
@@ -562,6 +615,9 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
 
     /// The folder `renderedSource` was rendered against.
     private var renderedFolder: URL?
+
+    /// The text size `renderedSource` was rendered at.
+    private var renderedFontSize: CGFloat?
 
     /// The editor revision `renderedSource` was read at, if one was given.
     private var renderedRevision: Int?
@@ -582,6 +638,18 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
     private func apply(_ rendered: NSAttributedString) {
         renderedGeneration = generation
         unsafe textView.textStorage?.setAttributedString(rendered)
+    }
+
+    /// A copy of the rendering the view holds, if it is the finished rendering of exactly
+    /// `source` at `fontSize` — for File ▸ Print…, which would otherwise render the note
+    /// again, and which prints at its own size whatever size the view shows. Nil while
+    /// a render is in flight (the view may still show an older one) and for a note over
+    /// `Preferences.markdownRenderByteLimit`, whose view holds a message instead.
+    func finishedRendering(of source: String, fontSize: CGFloat) -> NSAttributedString? {
+        guard renderedGeneration == generation, renderedFontSize == fontSize,
+              Self.isSameText(source, renderedSource),
+              source.utf8.count <= Preferences.markdownRenderByteLimit else { return nil }
+        return textView.attributedString().copy() as? NSAttributedString
     }
 
     /// Drops any render still in flight. Called as the note is torn down.
@@ -666,7 +734,9 @@ final class NoteMarkdownPane: NSObject, NSTextViewDelegate {
             }
         }
         guard let found else { return false }
-        textView.scrollRangeToVisible(found)
+        // To the top of the view, as a browser takes an anchor, rather than only far
+        // enough to bring it into sight — which left a heading below on the bottom line.
+        scrollLineToTop(containing: found.location)
         textView.showFindIndicator(for: found)
         return true
     }
@@ -1094,7 +1164,7 @@ enum NoteMarkdownWarmUp {
         hasRun = true
 
         let options = NoteMarkdownRenderer.Options(
-            fontSize: Preferences.bodyFontSize,
+            fontSize: Preferences.noteTextSize,
             fillCornerRadius: Preferences.markdownFillCornerRadius,
             maxImageWidth: Preferences.markdownMaxImageWidth,
             notesFolder: nil)

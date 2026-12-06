@@ -83,6 +83,9 @@ extension Notification.Name {
     /// Posted by View ▸ View as Markdown (Static) / View as Text. The open Markdown note's
     /// editor switches to its other view — see `NoteEditorContainer.installViewModeBar`.
     static let nvNotesToggleViewMode = Notification.Name("nvNotesToggleViewMode")
+    /// Posted by View ▸ Scroll to Top. The open note's body scrolls to its top or, with no
+    /// note open, the notes list does — see `NSScrollView.glideToTop()`.
+    static let nvNotesScrollToTop = Notification.Name("nvNotesScrollToTop")
 }
 
 extension NoteStore {
@@ -105,6 +108,9 @@ extension NoteStore {
 /// macOS handles their enablement and localization of the standard key-equivalent glyphs.
 private struct NoteCommands: Commands {
     let store: NoteStore
+    /// The note text size, read so View ▸ Make Text Bigger / Smaller are disabled at the
+    /// ends of the range and Make Text Normal Size at the default. See `Preferences.noteTextSize`.
+    @AppStorage(Preferences.noteTextSizeKey) private var textSize = Double(Preferences.bodyFontSize)
     /// The installed plain-text editors behind File ▸ Edit With.
     private let editors = ExternalEditors.shared
 
@@ -150,14 +156,14 @@ private struct NoteCommands: Commands {
                 NotificationCenter.default.post(name: .nvNotesToggleRename, object: nil)
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             Button("Reveal in Finder") {
                 guard let note = store.selectedNote else { return }
                 NSWorkspace.shared.activateFileViewerSelecting([note.url])
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             // Every installed plain-text editor.
             // Read from `ExternalEditors.shared`, which is observable, so the submenu is
@@ -174,7 +180,7 @@ private struct NoteCommands: Commands {
                     }
                 }
             }
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             // "Convert to Markdown file" or "Convert to plain text file": always the format
             // the selected note is NOT in. `noteFormatRevision` is read so the title is
@@ -190,7 +196,7 @@ private struct NoteCommands: Commands {
                 Task { await store.convert(note, to: note.format.other) }
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             // Deselects the note and returns the keyboard to the search field. See
             // `NoteStore.closeSelectedNote()` for what "closed" means here.
@@ -203,7 +209,7 @@ private struct NoteCommands: Commands {
                 store.closeSelectedNoteAndFocusSearchField()
             }
             .keyboardShortcut("d", modifiers: .command)
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             Button("Delete") {
                 guard let note = store.selectedNote else { return }
@@ -212,7 +218,7 @@ private struct NoteCommands: Commands {
             // ⌘⌫ is the standard macOS "move to trash" equivalent, and this does move the
             // file to the Trash rather than unlinking it.
             .keyboardShortcut(.delete, modifiers: .command)
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             Divider()
 
@@ -232,6 +238,22 @@ private struct NoteCommands: Commands {
         // trailing separator an emptied group leaves behind. SwiftUI adds the divider above
         // it on its own.
         CommandGroup(replacing: .saveItem) {
+            // Printing, on AppKit's print system — see 23.30 NotePrinting.swift. Page
+            // Setup governs the paper every print starts from; Print prints the open note.
+            Button("Page Setup…") {
+                NotePrinter.runPageSetup()
+            }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+
+            Button("Print…") {
+                guard let note = store.selectedNote else { return }
+                NotePrinter.print(note, store: store)
+            }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(store.noteForCommands == nil)
+
+            Divider()
+
             // Closing the last window quits the app — see
             // `applicationShouldTerminateAfterLastWindowClosed` below.
             Button("Close Window") {
@@ -266,7 +288,7 @@ private struct NoteCommands: Commands {
             }
             // Every one of them acts on the open note, and there is nothing to find in a
             // note that is not open.
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
 
             // Spell checking as you type, remembered PER NOTE — on unless turned off for
             // the open note. A Toggle over the store rather than AppKit's own
@@ -285,7 +307,7 @@ private struct NoteCommands: Commands {
                         store.setSpellChecking(enabled, for: note)
                     }))
             }
-            .disabled(store.selectedNote == nil)
+            .disabled(store.noteForCommands == nil)
         }
 
         // The app cannot open a second window, so the standard Window-menu items for
@@ -304,13 +326,44 @@ private struct NoteCommands: Commands {
         // whenever it is opened. The switch itself belongs to the editor, which is told
         // by notification, as the Find items tell the find bar.
         CommandGroup(replacing: .toolbar) {
-            let isMarkdownOpen = store.selectedNote?.isMarkdown == true
+            // The open note's top or, with none open, the list's. Disabled only when there
+            // is nothing to scroll: no note open and the list fits its viewport.
+            Button("Scroll to Top") {
+                NotificationCenter.default.post(name: .nvNotesScrollToTop, object: nil)
+            }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(!store.isMainWindowKey || (store.selectedNote == nil && !store.isNotesListScrollable))
+
+            Divider()
+
+            let isMarkdownOpen = store.noteForCommands?.isMarkdown == true
             Button(isMarkdownOpen && store.isShowingStaticMarkdown
                    ? "View as Text" : "View as Markdown (Static)") {
                 NotificationCenter.default.post(name: .nvNotesToggleViewMode, object: nil)
             }
             .keyboardShortcut("m", modifiers: [.command, .shift])
             .disabled(!isMarkdownOpen)
+
+            Divider()
+
+            // The note body's text size, one point a step, for every note at once and for
+            // both of a Markdown note's views. Not tied to an open note: it is a setting,
+            // and the next note opened shows it. Printing keeps its own size.
+            let size = Preferences.clampedNoteTextSize(textSize)
+            Button("Make Text Bigger") { Preferences.adjustNoteTextSize(by: 1) }
+                .keyboardShortcut("+", modifiers: .command)
+                .disabled(size >= Preferences.noteTextSizeRange.upperBound)
+
+            Button("Make Text Normal Size") { Preferences.resetNoteTextSize() }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(size == Preferences.bodyFontSize)
+
+            Button("Make Text Smaller") { Preferences.adjustNoteTextSize(by: -1) }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(size <= Preferences.noteTextSizeRange.lowerBound)
+
+            // Sets the group off from the system's Enter Full Screen, which follows it.
+            Divider()
         }
 
         // No help book, so no Help menu. Emptying the group is what stops SwiftUI putting
@@ -356,6 +409,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
                 return nil
             }
         }
+    }
+
+    /// ⌘= as a second key for View ▸ Make Text Bigger, as Safari and TextEdit have it.
+    ///
+    /// The menu item's key is ⌘+, and AppKit matches it only when "+" is what is typed —
+    /// ⇧⌘= on most layouts. Plain ⌘= reaches no menu item (checked: `NSMenu` does not
+    /// match "+" against it), so it is taken here. Not in a panel or under a sheet, whose
+    /// keys are their own.
+    private func installTextSizeKeyAlias() {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "=",
+                  let window = event.window, !(window is NSPanel), window.attachedSheet == nil
+            else { return event }
+            // At the largest size the menu item is disabled, and a key aimed at a disabled
+            // item beeps — as ⌘− does at the smallest. This key reaches no item, so the
+            // beep is given here.
+            guard Preferences.noteTextSize < Preferences.noteTextSizeRange.upperBound else {
+                NSSound.beep()
+                return nil
+            }
+            Preferences.adjustNoteTextSize(by: 1)
+            return nil
+        }
+    }
+
+    /// Keeps `NoteStore.isMainWindowKey` current. A panel (an alert) taking the keyboard
+    /// leaves it as it was: the main window is still the one being worked in.
+    private func trackMainWindowKey() {
+        NotificationCenter.default.addObserver(self, selector: #selector(windowDidBecomeKey(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: nil)
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, !(window is NSPanel),
+              let store = Self.store else { return }
+        let isMain = window.delegate !== settingsWindowController
+        if store.isMainWindowKey != isMain { store.isMainWindowKey = isMain }
     }
 
     /// What the undo key monitor does with a key press.
@@ -428,6 +519,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         HelpMenuRemover.install()
 
         installDeletionUndoKey()
+        installTextSizeKeyAlias()
+        trackMainWindowKey()
 
         // So the first switch to the static Markdown view is as quick as the rest. Mostly
         // in the background; its short main-thread part waits until launch has settled.

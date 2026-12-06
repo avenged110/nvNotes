@@ -63,6 +63,29 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
     /// The title, which doubles as the inline rename field. See the file header.
     private let titleField = NSTextField(frame: .zero)
     private let dateField = NSTextField(labelWithString: "")
+
+    /// The widest stamp `NoteRowDateFormatter` can produce, measured once in the date's
+    /// font and cell: the longest month abbreviation with a two-digit day, and the
+    /// longest time. Digits in the system font are tabular, so the day and year chosen
+    /// do not change the answer.
+    @MainActor private static let dateColumnWidth: CGFloat = {
+        let cell = NoteRowLabelCell(textCell: "")
+        cell.font = .systemFont(ofSize: Preferences.rowDateFontSize)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        var samples = (1...12).compactMap { month in
+            calendar.date(from: DateComponents(year: 2026, month: month, day: 28))
+        }
+        samples += [0, 12].compactMap { hour in
+            calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: hour + 10, minute: 58))
+        }
+        let strings = samples.map { NoteRowDateFormatter.dateString(for: $0) }
+            + samples.map { NoteRowDateFormatter.timeString(for: $0) }
+        return strings.map { string -> CGFloat in
+            cell.stringValue = string
+            return cell.cellSize.width
+        }.max().map { ceil($0) } ?? 80
+    }()
     private let previewField = NSTextField(labelWithString: "")
 
     /// The ".txt" / ".md" tag beneath the timestamp, beside the preview. Hidden when the
@@ -202,8 +225,10 @@ final class NoteRowCell: NSTableCellView, NSTextFieldDelegate {
                 equalToConstant: Preferences.rowTitleLineHeight + bezel * 2),
 
             dateField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(pad - labelInset)),
-            dateField.leadingAnchor.constraint(
-                greaterThanOrEqualTo: titleField.trailingAnchor, constant: 4),
+            // One width for every stamp — "1:47 AM" and "Nov 12, 2026" alike — so the
+            // title's column, which ends where the date's begins, is the same in every row.
+            dateField.widthAnchor.constraint(equalToConstant: Self.dateColumnWidth),
+            dateField.leadingAnchor.constraint(equalTo: titleField.trailingAnchor, constant: 2),
             dateField.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
 
             // Flush with the timestamp's text above it, which sits `labelInset` inside
@@ -907,4 +932,8 @@ enum NoteRowDateFormatter {
         }
         return dateFormatter.string(from: date)
     }
+
+    /// Each format on its own, for measuring the column the stamp sits in.
+    static func timeString(for date: Date) -> String { timeFormatter.string(from: date) }
+    static func dateString(for date: Date) -> String { dateFormatter.string(from: date) }
 }

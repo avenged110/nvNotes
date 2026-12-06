@@ -342,6 +342,9 @@ struct ScrollAnchorPreferenceKey: PreferenceKey {
 @MainActor
 final class AppKitScrollActivation {
     private(set) var isActive: Bool
+    /// The same flag, observable, for the few views that must follow it: `.activeTabHelp(_:)`.
+    /// Separate so that flipping it re-runs only those views, never the scroll view's.
+    let visibility: AppKitScrollVisibility
     /// The coordinator currently applying changes; a replaced scroll view's teardown must
     /// not unhook its successor's handler.
     private weak var owner: AnyObject?
@@ -349,11 +352,13 @@ final class AppKitScrollActivation {
 
     init(isActive: Bool = true) {
         self.isActive = isActive
+        visibility = AppKitScrollVisibility(isActive: isActive)
     }
 
     func setActive(_ active: Bool) {
         guard active != isActive else { return }
         isActive = active
+        visibility.isActive = active
         onChange?()
     }
 
@@ -366,6 +371,47 @@ final class AppKitScrollActivation {
         guard self.owner === owner else { return }
         self.owner = nil
         onChange = nil
+    }
+}
+
+/// `AppKitScrollActivation.isActive`, observable. See `.activeTabHelp(_:)`.
+@MainActor
+@Observable
+final class AppKitScrollVisibility {
+    fileprivate(set) var isActive: Bool
+    fileprivate init(isActive: Bool) { self.isActive = isActive }
+}
+
+private struct AppKitScrollActivationKey: EnvironmentKey {
+    static let defaultValue: AppKitScrollActivation? = nil
+}
+
+extension EnvironmentValues {
+    /// The activation of the tab plane this view sits in, set by `.appKitScrollActivation(_:isActive:)`;
+    /// nil outside one. A constant reference, so setting it never dirties the hosted tree.
+    var appKitScrollActivation: AppKitScrollActivation? {
+        get { self[AppKitScrollActivationKey.self] }
+        set { self[AppKitScrollActivationKey.self] = newValue }
+    }
+}
+
+/// `.help` that exists only while the enclosing tab plane is active. A hidden tab plane (zero
+/// opacity, hit-testing gated off) keeps its hosting view, and SwiftUI's `.help` registers an
+/// AppKit tooltip rect there that AppKit shows on hover whatever covers it, so a hidden tab's
+/// tooltips appeared over the selected one. Outside a tab plane it is plain `.help`.
+private struct ActiveTabHelp: ViewModifier {
+    let text: String
+    @Environment(\.appKitScrollActivation) private var activation
+
+    func body(content: Content) -> some View {
+        content.help(activation?.visibility.isActive ?? true ? text : "")
+    }
+}
+
+extension View {
+    /// `.help(text)` for content in a tab plane that can be hidden. See `ActiveTabHelp`.
+    func activeTabHelp(_ text: String) -> some View {
+        modifier(ActiveTabHelp(text: text))
     }
 }
 
@@ -393,10 +439,12 @@ private struct AppKitScrollActivationRelay: NSViewRepresentable {
 }
 
 extension View {
-    /// Sets `activation` to `isActive` whenever the latter changes. See `AppKitScrollActivation`.
+    /// Sets `activation` to `isActive` whenever the latter changes, and hands it to the content's
+    /// environment (`\.appKitScrollActivation`, for `.activeTabHelp(_:)`). See `AppKitScrollActivation`.
     func appKitScrollActivation(_ activation: AppKitScrollActivation, isActive: Bool) -> some View {
-        background(AppKitScrollActivationRelay(activation: activation, isActive: isActive)
-            .frame(width: 0, height: 0))
+        environment(\.appKitScrollActivation, activation)
+            .background(AppKitScrollActivationRelay(activation: activation, isActive: isActive)
+                .frame(width: 0, height: 0))
     }
 }
 
@@ -449,6 +497,10 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
     var alwaysOverflows: Bool
     /// See `AppKitScrollStyle`.
     var style: AppKitScrollStyle
+    /// Room kept clear below the vertical scroller, for an overlay along the bottom edge (a status bar). Unlike `style`,
+    /// it is applied on every update, so it follows the overlay as it shows, hides, or changes height. The content
+    /// supplies its own matching bottom headroom.
+    var scrollerBottomInset: CGFloat
 
     init(
         modifier: Modifier,
@@ -459,8 +511,10 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
         contentResetKey: AnyHashable? = nil,
         alwaysOverflows: Bool = false,
         style: AppKitScrollStyle = .standard,
+        scrollerBottomInset: CGFloat = 0,
         @ViewBuilder content: () -> Content
     ) {
+        self.scrollerBottomInset = scrollerBottomInset
         self.activation = activation
         self.style = style
         self.alwaysOverflows = alwaysOverflows
@@ -484,6 +538,7 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
                 contentResetKey: contentResetKey,
                 alwaysOverflows: alwaysOverflows,
                 style: style,
+                scrollerBottomInset: scrollerBottomInset,
                 revision: AppKitScrollRevision.next(),
                 content: content
             )
@@ -824,6 +879,8 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
     let alwaysOverflows: Bool
     /// Applied once, in makeNSView. See `AppKitScrollStyle`.
     let style: AppKitScrollStyle
+    /// See `AppKitScrollView.scrollerBottomInset`.
+    let scrollerBottomInset: CGFloat
     /// See `AppKitScrollRevision`.
     let revision: Int
     let content: Content
@@ -1335,6 +1392,9 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
 
     func updateNSView(_ scrollView: HitTestGatedScrollView, context: Context) {
         let coordinator = context.coordinator
+        if scrollView.scrollerInsets.bottom != scrollerBottomInset {
+            scrollView.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: scrollerBottomInset, right: 0)
+        }
         /// Keep the live-scroll callback and the wired proxy current. Both are
         /// cheap assignments and are deliberately kept outside the isContinuous
         /// guard below so neither can go stale mid-animation.
@@ -2471,7 +2531,13 @@ final class GlyphBadgeView: NSView {
         case none
     }
 
+    /// The fill's outline. A triangle's box is `triangleScale` times the diameter, with its base a
+    /// little wider; its rounded corners leave it drawn about 17 pt tall in an 18 pt badge. Its glyph
+    /// sits low, where the body is widest.
+    enum Shape: Equatable { case circle, triangle }
+
     var content: Content = .none { didSet { if content != oldValue { applyContent() } } }
+    var shape: Shape = .circle { didSet { if shape != oldValue { invalidateIntrinsicContentSize(); needsLayout = true } } }
     /// The fill; nil draws no circle (a bare glyph).
     var fillColor: NSColor? = .systemGreen { didSet { applyColors() } }
     var ink: NSColor = .white { didSet { applyColors() } }
@@ -2490,7 +2556,7 @@ final class GlyphBadgeView: NSView {
     /// own; pass SwiftUI's measure of the same text to sit where a SwiftUI `Text` would.
     var characterLineHeight: CGFloat? { didSet { needsLayout = true } }
 
-    private let circle = CAShapeLayer()
+    private let circle = GlyphBadgeFillLayer()
     private let sheenLayer = CAGradientLayer()
     private let sheenMask = CAShapeLayer()
     /// Carries the glyph's view shadow, so the circle's layer shadow is not doubled.
@@ -2499,7 +2565,13 @@ final class GlyphBadgeView: NSView {
     private let characterField = NSTextField(labelWithString: "")
 
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: diameter, height: diameter) }
+    override var intrinsicContentSize: NSSize { NSSize(width: shapeWidth, height: diameter) }
+
+    /// The triangle's base is this much wider than its height, as in SF Symbols' triangle.fill.
+    static let triangleAspect: CGFloat = 1.12
+    static let triangleScale: CGFloat = 1.095
+    private var shapeHeight: CGFloat { shape == .triangle ? diameter * Self.triangleScale : diameter }
+    private var shapeWidth: CGFloat { shape == .triangle ? shapeHeight * Self.triangleAspect : diameter }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -2531,21 +2603,35 @@ final class GlyphBadgeView: NSView {
 
     override func layout() {
         super.layout()
-        let disc = CGRect(x: (bounds.width - diameter) / 2, y: (bounds.height - diameter) / 2,
-                          width: diameter, height: diameter)
-        /// A continuous capsule rather than an ellipse: on a square it is a hair squarer than
-        /// a true circle, and it is the disc the AppKit cards drew before this view replaced them.
-        let path = Capsule(style: .continuous).path(in: disc).cgPath
+        let disc = CGRect(x: (bounds.width - shapeWidth) / 2, y: (bounds.height - shapeHeight) / 2,
+                          width: shapeWidth, height: shapeHeight)
+        /// A true ellipse, as SwiftUI's `Circle` draws, so it matches the SwiftUI `GlyphBadge`. A continuous
+        /// capsule is a hair squarer at the diagonals, which read as an uneven edge on dark bands.
+        let path = shape == .triangle
+            ? Self.roundedTriangle(in: disc, cornerRadius: shapeHeight * 0.14)
+            : { let ellipse = CGMutablePath(); ellipse.addEllipse(in: disc); return ellipse }()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        circle.frame = bounds
-        circle.path = path
-        circle.shadowPath = path
+        /// Sublayers added by hand keep a contents scale of 1 and draw blurred, rough edges on a
+        /// Retina screen; they take the window's.
+        let backingScale = unsafe window?.backingScaleFactor ?? 2
+        for layer in [circle, sheenLayer, sheenMask] where layer.contentsScale != backingScale {
+            layer.contentsScale = backingScale
+        }
+        /// The fill draws into its own bounds, so it gets a margin for a shape that reaches past the view's.
+        let margin: CGFloat = 4
+        /// `addPath(_:transform:)` takes the transform by value, unlike `copy(using:)`'s unsafe pointer.
+        let fillPath = CGMutablePath()
+        fillPath.addPath(path, transform: CGAffineTransform(translationX: margin, y: margin))
+        circle.frame = bounds.insetBy(dx: -margin, dy: -margin)
+        circle.path = fillPath
+        circle.shadowPath = fillPath
         sheenLayer.frame = bounds
         sheenMask.frame = bounds
         sheenMask.path = path
         CATransaction.commit()
-        glyphHost.frame = bounds
+        /// On a triangle the glyph drops toward the base (y is down: the view is flipped).
+        glyphHost.frame = shape == .triangle ? bounds.offsetBy(dx: 0, dy: (shapeHeight * 0.12).rounded()) : bounds
         symbolView.frame = glyphHost.bounds
         /// The label rule (see the type's notes), rounded in window pixels as SwiftUI rounds.
         let size = characterField.intrinsicContentSize
@@ -2566,6 +2652,25 @@ final class GlyphBadgeView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+
+    /// A triangle, apex up in this flipped view, with its three corners rounded.
+    private static func roundedTriangle(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
+        let apex = CGPoint(x: rect.midX, y: rect.minY)
+        let right = CGPoint(x: rect.maxX, y: rect.maxY)
+        let left = CGPoint(x: rect.minX, y: rect.maxY)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.addArc(tangent1End: right, tangent2End: apex, radius: r)
+        path.addArc(tangent1End: apex, tangent2End: left, radius: r)
+        path.addArc(tangent1End: left, tangent2End: right, radius: r)
+        path.closeSubpath()
+        return path
     }
 
     private func applyContent() {
@@ -2691,14 +2796,41 @@ class GlyphSymbolView: NSView {
         let rect = NSRect(origin: origin, size: symbol.image.size)
         /// Replace the black with the tint, keeping its coverage, in an image of its own: a .sourceIn fill
         /// on the view's backing, at a rect off the pixel grid, could leave a dark seam in the glyph.
-        let image = symbol.image, tint = tint
-        let tinted = NSImage(size: image.size, flipped: false) { r in
+        Self.tinted(symbol.image, tint).draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                                              respectFlipped: true, hints: nil)
+    }
+
+    /// Nonisolated so the drawing handler is too: NSImage may run it on whatever thread draws the
+    /// image, and a handler inheriting the view's main-actor isolation would trap off the main thread.
+    private nonisolated static func tinted(_ image: NSImage, _ tint: NSColor) -> NSImage {
+        NSImage(size: image.size, flipped: false) { r in
             image.draw(in: r)
             tint.set()
             r.fill(using: .sourceIn)
             return true
         }
-        tinted.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+}
+
+/// `GlyphBadgeView`'s fill: a path filled by Core Graphics. A `CAShapeLayer` is filled by the
+/// compositor with coarser antialiasing, which left the circle's edge visibly rough.
+final class GlyphBadgeFillLayer: CALayer {
+    var path: CGPath? { didSet { setNeedsDisplay() } }
+    var fillColor: CGColor? { didSet { setNeedsDisplay() } }
+
+    override init() {
+        super.init()
+        needsDisplayOnBoundsChange = true
+    }
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    override func draw(in ctx: CGContext) {
+        guard let path, let fillColor else { return }
+        ctx.setShouldAntialias(true)
+        ctx.addPath(path)
+        ctx.setFillColor(fillColor)
+        ctx.fillPath()
     }
 }
 
