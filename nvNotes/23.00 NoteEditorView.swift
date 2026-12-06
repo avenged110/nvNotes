@@ -107,6 +107,10 @@ struct NoteEditorView: View {
     /// links off on the first frame.
     @AppStorage(Preferences.recognizeHyperlinksKey) private var recognizeHyperlinks = true
 
+    /// View ▸ Make Text Bigger / Normal Size / Smaller. Read here, as the two above
+    /// are, so a change reaches the open note at once. Clamped where it is used.
+    @AppStorage(Preferences.noteTextSizeKey) private var textSize = Double(Preferences.bodyFontSize)
+
     var body: some View {
         if store.sourceFolderState == .ready, let note = store.selectedNote {
             NoteEditorRepresentable(note: note,
@@ -114,6 +118,7 @@ struct NoteEditorView: View {
                                     externalEditToken: store.externalEditToken,
                                     preferLightBody: preferLightBody,
                                     recognizeHyperlinks: recognizeHyperlinks,
+                                    textSize: Preferences.clampedNoteTextSize(textSize),
                                     checksSpelling: store.isSpellCheckingEnabled(for: note))
                 // The note's identity keys the representable, so selecting a different
                 // note builds a fresh editor — the undo stack, insertion point, and scroll
@@ -210,6 +215,9 @@ struct NoteEditorRepresentable: NSViewRepresentable {
 
     /// Whether URLs in the body are marked up as links. See `Preferences.recognizeHyperlinksKey`.
     let recognizeHyperlinks: Bool
+
+    /// The body's text size. See `Preferences.noteTextSize`.
+    let textSize: CGFloat
 
     /// Whether spelling is checked as you type in THIS note. See
     /// `NoteStore.isSpellCheckingEnabled(for:)`.
@@ -481,7 +489,10 @@ struct NoteEditorRepresentable: NSViewRepresentable {
             .cursor: NSCursor.pointingHand
         ]
 
-        textView.font = .systemFont(ofSize: Preferences.bodyFontSize)
+        textView.font = .systemFont(ofSize: textSize)
+        textView.bodyTextSize = textSize
+        // See `NoteTextView.textStorage(_:willProcessEditing:range:changeInLength:)`.
+        unsafe textView.textStorage?.delegate = textView
         textView.textColor = .textColor
         textView.backgroundColor = .textBackgroundColor
         textView.drawsBackground = true
@@ -499,7 +510,7 @@ struct NoteEditorRepresentable: NSViewRepresentable {
         // the text storage keeps it O(1): the layout manager falls back to this for every
         // paragraph carrying no style of its own, which in plain text is all of them.
         // See `Preferences.bodyParagraphStyle`.
-        textView.defaultParagraphStyle = Preferences.bodyParagraphStyle
+        textView.defaultParagraphStyle = Preferences.bodyParagraphStyle(forFontSize: textSize)
 
         // `textContainerInset` puts whitespace left and right of the body without
         // narrowing the clickable/scrollable area.
@@ -658,6 +669,11 @@ struct NoteEditorRepresentable: NSViewRepresentable {
         textView.note = note
         textView.applySpellChecking(checksSpelling)
 
+        // Re-applied every update, and a no-op unless it changed. The static view, if it
+        // is the one showing, renders again at the new size; a hidden one does so when it
+        // is next shown (see `NoteMarkdownPane.show`).
+        if textView.applyTextSize(textSize) { container.refreshMarkdownIfShowing() }
+
         // Re-asserted every update: an external edit can turn a file into something this
         // app will not rewrite, or back.
         textView.isEditable = note.isEditable
@@ -804,6 +820,56 @@ final class NoteTextView: NSTextView {
     /// Mirrors `Preferences.recognizeHyperlinksKey`. With it off, `mouseDown` stops
     /// intercepting clicks and a URL behaves as the ordinary text it is drawn as.
     var recognizesHyperlinks = true
+
+    // MARK: - Text Size
+
+    /// Sets the body's text size, keeping the line at the top of the view at the top.
+    /// Returns whether the size changed.
+    ///
+    /// `font` on a plain-text view restyles the whole text as an attribute change: it is
+    /// not an edit, so it is not undoable, not reported to the store, and not written to
+    /// disk, and the static Markdown view's revision (characters only) does not move.
+    @discardableResult
+    func applyTextSize(_ size: CGFloat) -> Bool {
+        guard font?.pointSize != size || bodyTextSize != size else { return false }
+        bodyTextSize = size
+        let top = topVisibleCharacterIndex
+        // One editing group, so the font and the tab grid invalidate the layout once
+        // between them rather than once each.
+        let storage = unsafe textStorage
+        storage?.beginEditing()
+        font = .systemFont(ofSize: size)
+        applyTabGrid(forFontSize: size)
+        storage?.endEditing()
+        // New layout, new height: the scroll bar has to cover the whole note again.
+        ensureFullLayout()
+        if let top {
+            pendingScrollCharacterIndex = top
+            restorePendingScrollPosition()
+        }
+        return true
+    }
+
+    /// The body's point size: the one size every character of the note is set in.
+    /// Kept apart from `font`, which reports the first character's font and so cannot be
+    /// trusted to say what the body SHOULD be while a stray run is being corrected.
+    var bodyTextSize: CGFloat = Preferences.bodyFontSize
+
+    /// Scales the tab stops with the text. See `Preferences.bodyParagraphStyle(forFontSize:)`.
+    ///
+    /// The style is written into the storage as well as `defaultParagraphStyle`, because a
+    /// body assigned as a `String` took its paragraph style from `typingAttributes` and
+    /// carries it as an attribute, which a new default does not reach. An attribute change,
+    /// like setting `font`: not undoable, not saved, and not a Markdown revision.
+    func applyTabGrid(forFontSize size: CGFloat) {
+        let style = Preferences.bodyParagraphStyle(forFontSize: size)
+        defaultParagraphStyle = style
+        typingAttributes[.paragraphStyle] = style
+        guard let storage = unsafe textStorage, storage.length > 0 else { return }
+        storage.beginEditing()
+        storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+        storage.endEditing()
+    }
 
     // MARK: - Scroll Position
 
@@ -1263,5 +1329,50 @@ enum NoteLinkDetector {
     static func open(_ url: URL) {
         guard isBrowsable(url) else { return }
         NSWorkspace.shared.open(url)
+    }
+}
+
+// MARK: - Uniform Body Attributes
+
+/// Holds every inserted run to the body's current font and tab grid.
+///
+/// Undo and Redo put deleted text back with the attributes it was DELETED with, so text
+/// removed at one size and restored after View ▸ Make Text Bigger or Smaller came back at
+/// the old size and on the old tab grid — a plain-text note with two sizes in it. Every
+/// character insertion, typed, pasted, loaded or restored, passes through here, and the
+/// edited range is set to the body's font and paragraph style before layout sees it.
+/// Attribute changes alone (link markup, the size change itself) carry no
+/// `.editedCharacters` and are left alone. Only font and paragraph style are written, so
+/// link and marked-text attributes survive.
+extension NoteTextView: NSTextStorageDelegate {
+    /// Whether all of `range` is a single run already set in `font` and `style`.
+    private static func carries(_ font: NSFont, _ style: NSParagraphStyle,
+                                across range: NSRange, in storage: NSTextStorage) -> Bool {
+        var fontRun = NSRange(), styleRun = NSRange()
+        let actualFont = unsafe storage.attribute(.font, at: range.location,
+                                                  longestEffectiveRange: &fontRun, in: range) as? NSFont
+        guard actualFont == font, fontRun == range else { return false }
+        let actualStyle = unsafe storage.attribute(.paragraphStyle, at: range.location,
+                                                   longestEffectiveRange: &styleRun, in: range) as? NSParagraphStyle
+        return actualStyle == style && styleRun == range
+    }
+
+    nonisolated func textStorage(_ textStorage: NSTextStorage,
+                                 willProcessEditing editedMask: NSTextStorageEditActions,
+                                 range editedRange: NSRange,
+                                 changeInLength delta: Int) {
+        guard editedMask.contains(.editedCharacters), editedRange.length > 0 else { return }
+        // Through the view's own storage rather than the parameter, which could not cross
+        // into the main-actor closure: this view is the delegate of that storage alone.
+        MainActor.assumeIsolated {
+            guard let storage = unsafe self.textStorage else { return }
+            let font = NSFont.systemFont(ofSize: bodyTextSize)
+            let style = defaultParagraphStyle ?? Preferences.bodyParagraphStyle(forFontSize: bodyTextSize)
+            // Nearly every insertion already carries both — typing and a loaded body take
+            // `typingAttributes` — so look before writing: on opening a 5 MB note the
+            // write was a second pass over the whole text for nothing.
+            if Self.carries(font, style, across: editedRange, in: storage) { return }
+            storage.addAttributes([.font: font, .paragraphStyle: style], range: editedRange)
+        }
     }
 }

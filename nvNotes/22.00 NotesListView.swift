@@ -121,6 +121,44 @@ private struct NotesTableRepresentable: NSViewRepresentable {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(handleToggleRename),
                 name: .nvNotesToggleRename, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleScrollToTop),
+                name: .nvNotesScrollToTop, object: nil)
+        }
+
+        /// View ▸ Scroll to Top with no note open: the list glides to its top. With a note
+        /// open the note's body is the one that scrolls (see `NoteEditorContainer`).
+        @objc private func handleScrollToTop() {
+            guard let tableView, unsafe tableView.window?.isKeyWindow == true,
+                  store?.selectedNote == nil else { return }
+            tableView.enclosingScrollView?.glideToTop()
+        }
+
+        /// Watches the list's height and its viewport's, which together decide whether
+        /// Scroll to Top has anywhere to go. See `NoteStore.isNotesListScrollable`.
+        func observeListScrollability(of scrollView: NSScrollView) {
+            guard let tableView else { return }
+            for view in [tableView, scrollView.contentView] as [NSView] {
+                view.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(updateListScrollability),
+                    name: NSView.frameDidChangeNotification, object: view)
+            }
+            updateListScrollability()
+        }
+
+        /// Deferred a turn when it changes: frame changes arrive inside layout and SwiftUI
+        /// updates, where writing observable store state is a write during a read.
+        @objc func updateListScrollability() {
+            guard let tableView, let clipView = tableView.enclosingScrollView?.contentView else { return }
+            let scrollable = tableView.frame.height > clipView.bounds.height + 0.5
+            guard store?.isNotesListScrollable != scrollable else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let store = self?.store, store.isNotesListScrollable != scrollable else { return }
+                    store.isNotesListScrollable = scrollable
+                }
+            }
         }
 
         @objc private func handleToggleRename() {
@@ -215,8 +253,11 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         func selectNote(at row: Int) {
             guard let store, row >= 0, row < notes.count else { return }
 
-            // Selecting a different note ends any rename in progress on the old one.
-            if editingNoteID != nil, editingNoteID != notes[row].id { endEditing() }
+            // Selecting a different note ends any rename in progress on the old one — by
+            // COMMITTING it, as clicking anywhere else does and as Finder does. Ending it
+            // bare threw the typed name away: the press reaches here before the field
+            // editor resigns, so the deferred commit then found no edit left to commit.
+            if editingNoteID != nil, editingNoteID != notes[row].id { commitEditingInProgress() }
 
             store.select(notes[row])
         }
@@ -400,7 +441,7 @@ private struct NotesTableRepresentable: NSViewRepresentable {
         /// How long the glide to an off-screen new note takes. Fixed rather than scaled by
         /// distance: from far down a long list, a distance-scaled glide would drag on, and
         /// the content it passes over is a blur either way.
-        private static let scrollDuration: TimeInterval = 0.2
+        static let scrollDuration: TimeInterval = 0.2
 
         /// Whether any part of the first row, or the padding above it, is on screen.
         var isFirstRowShowing: Bool {
@@ -532,6 +573,7 @@ private struct NotesTableRepresentable: NSViewRepresentable {
 
         coordinator.withSuppressedCallbacks { tableView.reloadData() }
         coordinator.syncSelection(to: selectedNote)
+        coordinator.observeListScrollability(of: scrollView)
 
         return scrollView
     }
@@ -862,4 +904,21 @@ final class NoteActionMenuItem: NSMenuItem {
     required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     @objc private func invoke() { handler() }
+}
+
+// MARK: - Scroll to Top
+
+extension NSScrollView {
+    /// Glides the document to its top over the list's own scroll duration, the glide a new
+    /// note off screen gets — View ▸ Scroll to Top, for the list and the note body alike.
+    func glideToTop() {
+        let clipView = contentView
+        guard clipView.bounds.origin.y != 0 else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NotesTableRepresentable.Coordinator.scrollDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            clipView.animator().setBoundsOrigin(NSPoint(x: clipView.bounds.origin.x, y: 0))
+        }
+        reflectScrolledClipView(clipView)
+    }
 }

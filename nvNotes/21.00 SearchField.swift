@@ -411,11 +411,16 @@ final class MainWindowToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegat
         guard selection.length == 0, selection.location == typedLength else { return }
 
         guard let title = store.selectedNote?.title else { return }
-        let titleLength = (title as NSString).length
-        guard titleLength > typedLength,
-              title.lowercased().hasPrefix(typed.lowercased()) else { return }
+        // Where the typed text ends IN THE TITLE, found by a case-insensitive anchored
+        // match rather than assumed to be `typedLength`: case folding can change a
+        // string's length ("ß" matches "SS", "İ" lowercases to two units), and cutting the
+        // title at the typed length then suggested a remainder that began mid-word.
+        let titleText = title as NSString
+        let typedInTitle = titleText.range(of: typed, options: [.caseInsensitive, .anchored])
+        guard typedInTitle.location == 0,
+              NSMaxRange(typedInTitle) < titleText.length else { return }
 
-        let remainder = (title as NSString).substring(from: typedLength)
+        let remainder = titleText.substring(from: NSMaxRange(typedInTitle))
 
         // `replaceCharacters(in:with:)` rather than assigning `stringValue`: a programmatic
         // field-editor edit posts no change notification, so this cannot re-enter and

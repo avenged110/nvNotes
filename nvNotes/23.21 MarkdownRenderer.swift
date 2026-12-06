@@ -1939,6 +1939,12 @@ private struct Builder {
         let style = NSMutableParagraphStyle()
         style.paragraphSpacing = paragraphGap
         if let alignment = shape.alignment { style.alignment = alignment }
+        // The editor's tab grid, scaled to this rendering's size, so a tab-aligned column
+        // lines up here as it does in the editor at every text size. An unbounded interval
+        // rather than the default's twelve fixed stops, which wrapped the line at the
+        // thirteenth tab. See `Preferences.bodyParagraphStyle(forFontSize:)`.
+        style.tabStops = []
+        style.defaultTabInterval = Preferences.bodyTabInterval * fontSize / Preferences.bodyFontSize
 
         // ── Enclosing boxes, outermost first ──────────────────────────────────────
         var textBlocks: [NSTextBlock] = shape.quoteIdentities.enumerated().map { index, identity in

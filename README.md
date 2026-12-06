@@ -9,6 +9,7 @@ A macOS 15 note-taking application in the style of nvALT and Notational Velocity
 - The selected folder is monitored for external changes and reflects them in nvNotes in near-real time, so you can optionally store it in a network-synced location, like iCloud Drive.
 - Easily open notes in external editors you might have installed.
 - Edit Markdown notes as plain text, then view the static, formatted version in-place (for files 5 MB and smaller).
+- Please note that the window intentionally uses fixed dimensions and cannot be made fullscreen or resized at this time.
 
 I've always loved nvALT for its wonderful simplicity (even though I only ever used a tiny fraction of its features) and for its storing of notes as plain text files without any kind of database. But I wanted something a bit more bespoke. So nvNotes is everything I loved about nvALT and none of the stuff I never used – nice and simple.
 

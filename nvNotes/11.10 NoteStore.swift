@@ -185,6 +185,19 @@ final class NoteStore: Loggable {
     /// `NoteEditorRepresentable.makeNSView`.
     var editorFocusRequest: UUID?
 
+    /// Whether the notes list holds more than its viewport shows, so View ▸ Scroll to Top
+    /// has somewhere to go with no note open. Kept by the list — see
+    /// `NotesTableRepresentable.Coordinator.updateListScrollability`.
+    var isNotesListScrollable = false
+
+    /// Whether the main window is the key window — false while Settings is in front.
+    /// The menu's note commands act on the main window's note, so they are disabled
+    /// while it is not the window being worked in. Kept by `AppDelegate`.
+    var isMainWindowKey = true
+
+    /// The note the menu's note commands act on: the open one, while its window is key.
+    var noteForCommands: Note? { isMainWindowKey ? selectedNote : nil }
+
     /// Bumped every time the person selects a note DELIBERATELY — by clicking a row, by
     /// arrowing through the list, or by creating one — as opposed to the selection moving
     /// on its own because the filter narrowed underneath it.
@@ -1553,6 +1566,11 @@ final class NoteStore: Loggable {
         // ends as the row leaves, and commits — has no file left to rename.
         guard isInLibrary(note), !notesBeingDeleted.contains(ObjectIdentifier(note)) else { return }
 
+        // Whether the renamed note is the open one, as the rename begins. A rename can be
+        // committed BY selecting another note (see `selectNote(at:)` in the list), and
+        // must not take the selection back from it when it lands.
+        let wasSelected = selectedNote === note
+
         // Any outstanding body write must land at the OLD path before the file moves.
         await flushPendingWrite()
 
@@ -1576,11 +1594,14 @@ final class NoteStore: Loggable {
 
             allNotes = sorted(allNotes)
             applyFilter(forceUncached: true)
-            selectedNote = note
-            // The note is the same object with a new title, and `Note` is not observable —
-            // so the bump is what tells the search field its displayed name is stale.
-            explicitSelectionToken += 1
-            Preferences.lastSelectedNotePath = record.url.path(percentEncoded: false)
+            if wasSelected, selectedNote == nil || selectedNote === note {
+                selectedNote = note
+                // The note is the same object with a new title, and `Note` is not
+                // observable — so the bump is what tells the search field its displayed
+                // name is stale.
+                explicitSelectionToken += 1
+                Preferences.lastSelectedNotePath = record.url.path(percentEncoded: false)
+            }
         } catch {
             Self.log("Rename failed for \(note.title): \(error.localizedDescription)")
             presentError(error, title: "The note could not be renamed.")
